@@ -8,6 +8,8 @@
 //                  without it (symbols kept): libts_sema.a as built, <file>.debug (Linux, found through the binary's
 //                  gnu-debuglink or build-id) or <file>.dSYM (macOS)
 //   sbom.cdx.json  the CycloneDX SBOM of what dist/ contains (sbom.js)
+// On Windows (MSVC targets; experimental, no --napi yet): ts_sema.lib, ts_sema.dll and its import library
+// ts_sema.dll.lib, debug info not split off. Needs CC=clang and AR=llvm-ar.
 //
 //   node build.js [--variant mimalloc|plain] [--target <triple>] [--toolchain <rustup toolchain>] [--jobs <n>]
 //                 [--nice <n>] [--cpus <taskset list>] [--mem-floor <MB>] [--native] [--lto off|thin|fat]
@@ -44,7 +46,6 @@ const cpus = opt('--cpus')
 const memFloor = Number(opt('--mem-floor', 0))
 const pgoGen = opt('--pgo-gen')
 const pgoUse = opt('--pgo-use')
-const lto = opt('--lto', 'off')
 // The C ABI (capi/include/ts_sema.h): the only symbols the shared library and the addon export.
 const SYMBOLS = ['bun_sema_check', 'bun_sema_free', 'bun_sema_set_libs', 'bun_sema_builtin_lib']
 const CC = process.env.CC || 'cc'
@@ -70,6 +71,14 @@ const limited = (cmd, argv) => {
 const rustcInfo = run('rustc', ['-vV'])
 const triple = opt('--target', rustcInfo.match(/^host: (.+)$/m)[1])
 const musl = triple.includes('musl')
+const windows = triple.includes('windows')
+if (windows && flag('--napi')) throw new Error('--napi is not supported on Windows yet')
+// Windows linkers resolve every symbol before they drop unused functions, so the references to Bun's C++ side have to be
+// gone before the link: rustc drops them with fat LTO (Bun's scripts/rust-test.ts does the same).
+const lto = opt('--lto', windows ? 'fat' : 'off')
+// clang for MSVC targets: the DLL C runtime, which Rust's MSVC targets use, and lld.
+const msvcCompile = windows ? ['-fms-runtime-lib=dll'] : []
+const msvcLink = windows ? ['-fuse-ld=lld'] : []
 log(`${variant} for ${triple}, ${rustcInfo.split('\n')[0]}`)
 
 // Newer nightlies split `allocator_api`, and Bun (pinned to an older nightly) only enables the old feature. A rustc
@@ -95,6 +104,10 @@ const rustflags = ['--cap-lints=warn', '--print=native-static-libs']
 if (flag('--no-builtin-libs')) rustflags.push('--cfg', 'ts_sema_no_builtin_libs')
 if (knowsFeature('allocator_ext')) rustflags.push('-Zcrate-attr=feature(allocator_ext)')
 if (variant === 'mimalloc') rustflags.push('--cfg', 'bun_sema_mimalloc')
+// macOS: LLVM merges identical functions into one plus aliases, and an alias of a weak function (Bun's stand-ins in
+// sema/standalone) comes out as a private symbol in a Mach-O object: "Undefined symbols" when linking (found
+// 2026-12-08, nightly-2026-11-14). Trampolines keep every symbol.
+if (triple.includes('apple')) rustflags.push('-Zmerge-functions=trampolines')
 if (flag('--native')) rustflags.push('-C', 'target-cpu=native')
 if (pgoGen) rustflags.push(`-Cprofile-generate=${resolve(pgoGen)}`)
 if (pgoUse) rustflags.push(`-Cprofile-use=${resolve(pgoUse)}`)
@@ -111,7 +124,7 @@ if (variant === 'mimalloc') {
     'MI_BUILD_RELEASE', 'MI_CMAKE_BUILD_TYPE=release']
   // musl: local-dynamic TLS, as Bun does.
   if (musl) defines.push('MI_LIBC_MUSL=1')
-  const ccArgs = ['-x', 'c', '-O3', '-g1', '-fPIC', '-fvisibility=hidden', ...(musl ? ['-ftls-model=local-dynamic'] : []),
+  const ccArgs = ['-x', 'c', '-O3', '-g1', ...(windows ? msvcCompile : ['-fPIC']), '-fvisibility=hidden', ...(musl ? ['-ftls-model=local-dynamic'] : []),
     '-Wno-deprecated', ...CFLAGS, ...defines.map(d => `-D${d}`), `-I${join(root, 'vendor/mimalloc/include')}`,
     '-c', join(root, 'vendor/mimalloc/src/static.c'), '-o', object]
   run(...limited(CC, ccArgs), { stdio: 'inherit' })
@@ -179,8 +192,9 @@ if (status !== 0) {
 // dist/
 rmSync(dist, { recursive: true, force: true })
 mkdirSync(dist)
-const archive = join(dist, 'libts_sema.a')
-copyFileSync(join(target, triple, 'release', 'libts_sema.a'), archive)
+const archiveName = windows ? 'ts_sema.lib' : 'libts_sema.a'
+const archive = join(dist, archiveName)
+copyFileSync(join(target, triple, 'release', archiveName), archive)
 if (extraObjects.length) run(AR, ['rs', archive, ...extraObjects])
 copyFileSync(join(root, 'capi/include/ts_sema.h'), join(dist, 'ts_sema.h'))
 // What an embedder links besides the archive: dead-code elimination, which is required (the archive refers to ~760
@@ -188,7 +202,11 @@ copyFileSync(join(root, 'capi/include/ts_sema.h'), join(dist, 'ts_sema.h'))
 // links with it), and rustc's native-static-libs.
 const darwin = triple.includes('apple')
 const nativeLibs = readFileSync(logFile, 'utf8').match(/native-static-libs: (.*)$/m)?.[1].trim().split(/\s+/) || []
-const link = [darwin ? '-Wl,-dead_strip' : '-Wl,--gc-sections', ...nativeLibs]
+// As clang arguments: on Windows rustc prints "kernel32.lib" and "/defaultlib:msvcrt". mimalloc needs the last four.
+const link = windows
+  ? ['-Wl,/OPT:REF', ...nativeLibs.map(l => l.startsWith('/') ? `-Wl,${l}` : `-l${l.replace(/\.lib$/, '')}`),
+      '-ladvapi32', '-lbcrypt', '-lshell32', '-luser32']
+  : [darwin ? '-Wl,-dead_strip' : '-Wl,--gc-sections', ...nativeLibs]
 
 // Debug info: line tables for everything (capi/Cargo.toml's debug = "line-tables-only", Bun's; -g1 for the C), so a
 // crash in a release build maps to file:line with the debug asset. The shared library and the addon ship without
@@ -218,9 +236,15 @@ function splitDebug (file) {
 
 // --shared: a shared library from the whole archive (mimalloc included) that exports only the C ABI, for dlopen and
 // any FFI. libts_sema.so on Linux, libts_sema.dylib (install name @rpath/libts_sema.dylib) on macOS.
-const sharedName = darwin ? 'libts_sema.dylib' : 'libts_sema.so'
+const sharedName = windows ? 'ts_sema.dll' : darwin ? 'libts_sema.dylib' : 'libts_sema.so'
 const shared = join(dist, sharedName)
-if (flag('--shared') && darwin) {
+if (flag('--shared') && windows) {
+  // /IMPLIB: the import library's default name is ts_sema.lib, the static library's.
+  run(...limited(CC, [...CFLAGS, ...msvcCompile, ...msvcLink, '-shared', '-o', shared, archive,
+    ...SYMBOLS.map(name => `-Wl,/EXPORT:${name}`), `-Wl,/IMPLIB:${join(dist, 'ts_sema.dll.lib')}`, ...LDFLAGS, ...link]),
+  { stdio: 'inherit' })
+  log(`${sharedName} linked`)
+} else if (flag('--shared') && darwin) {
   const list = join(work, 'ts_sema.exports')
   writeFileSync(list, SYMBOLS.map(name => `_${name}\n`).join(''))
   run(...limited(CC, [...CFLAGS, '-dynamiclib', '-o', shared, '-Wl,-all_load', archive,
@@ -329,12 +353,14 @@ if (flag('--napi')) {
 // The static archive too: dist/libts_sema.a without debug info (symbols kept), the archive as built in
 // dist/debug/libts_sema.a, for an embedder that wants line tables in its own binaries. Only now, after every link
 // (and dsymutil) above used the archive with its debug info; the tests below link the stripped one, as shipped.
-mkdirSync(debugDir, { recursive: true })
-copyFileSync(archive, join(debugDir, 'libts_sema.a'))
-if (darwin) run('strip', ['-S', archive])
-else run(OBJCOPY, ['--strip-debug', archive])
-run(AR, ['s', archive])
-log('libts_sema.a: debug info split off (dist/debug/libts_sema.a keeps it)')
+if (!windows) {
+  mkdirSync(debugDir, { recursive: true })
+  copyFileSync(archive, join(debugDir, 'libts_sema.a'))
+  if (darwin) run('strip', ['-S', archive])
+  else run(OBJCOPY, ['--strip-debug', archive])
+  run(AR, ['s', archive])
+  log('libts_sema.a: debug info split off (dist/debug/libts_sema.a keeps it)')
+}
 
 const upstream = JSON.parse(readFileSync(join(root, 'upstream.json'), 'utf8'))
 const info = {
@@ -350,14 +376,15 @@ run(process.execPath, [join(root, 'sbom.js')], { stdio: 'inherit' })
 // --test: link test/check.c against the archive the way an embedder would, and check test/fixture (one TS2322). With
 // --shared, also a build of it that loads the shared library with dlopen + dlsym, the way an FFI does.
 if (flag('--test')) {
-  const exe = join(work, 'check')
-  run(...limited(CC, [...CFLAGS, `-I${dist}`, join(root, 'test/check.c'), archive, ...LDFLAGS, ...link, '-o', exe]),
+  const exe = join(work, windows ? 'check.exe' : 'check')
+  run(...limited(CC, [...CFLAGS, ...msvcCompile, ...msvcLink, `-I${dist}`, join(root, 'test/check.c'), archive, ...LDFLAGS, ...link, '-o', exe]),
     { stdio: 'inherit' })
   run(exe, [join(root, 'test/fixture')], { stdio: 'inherit' })
   log('test passed (static)')
   if (existsSync(shared)) {
-    const dl = join(work, 'check-dl')
-    run(CC, [...CFLAGS, '-DTS_SEMA_DLOPEN', `-I${dist}`, join(root, 'test/check.c'), ...(darwin ? [] : ['-ldl']), '-o', dl],
+    const dl = join(work, windows ? 'check-dl.exe' : 'check-dl')
+    run(CC, [...CFLAGS, ...msvcCompile, ...msvcLink, '-DTS_SEMA_DLOPEN', `-I${dist}`, join(root, 'test/check.c'),
+      ...(darwin || windows ? [] : ['-ldl']), '-o', dl],
       { stdio: 'inherit' })
     run(dl, [join(root, 'test/fixture'), shared], { stdio: 'inherit' })
     log(`test passed (${sharedName} through dlopen)`)

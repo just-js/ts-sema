@@ -90,7 +90,7 @@ for (const id of included) {
       sum ? { hashes: [{ alg: 'SHA-256', content: sum }] } : {})
   } else {
     // Bun's own crates: Bun's license (LICENSE.md, MIT); the purl's subpath is the crate's directory in Bun's repo.
-    const dir = relative(bunRoot, dirname(p.manifest_path))
+    const dir = relative(bunRoot, dirname(p.manifest_path)).replaceAll('\\', '/')
     c = component('library', p.name, bun.version, `${bunPurl}#${dir}`, p.license || 'MIT',
       { group: 'oven-sh/bun', description: `Bun crate ${dir} (vendor/bun, unmodified)` })
   }

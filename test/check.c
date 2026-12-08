@@ -7,7 +7,18 @@
 #include <string.h>
 #include "ts_sema.h"
 #ifdef TS_SEMA_DLOPEN
+#ifdef _WIN32
+#include <windows.h>
+#define dlopen(path, flags) ((void *)LoadLibraryA(path))
+#define dlsym(lib, name) ((void *)GetProcAddress((HMODULE)(lib), name))
+static const char *dlerror(void) {
+  static char text[32];
+  snprintf(text, sizeof text, "error %lu", GetLastError());
+  return text;
+}
+#else
 #include <dlfcn.h>
+#endif
 #endif
 
 int main(int argc, char **argv) {
