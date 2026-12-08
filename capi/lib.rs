@@ -30,6 +30,17 @@ mod libs;
 #[global_allocator]
 static ALLOC: bun_alloc::Mimalloc = bun_alloc::Mimalloc;
 
+/// What Bun's crates call on Windows only and Bun's C++ side defines, as no-ops: both are about the threads and the
+/// assertions of JavaScriptCore, which this library doesn't have. (`bun_sema_standalone::native` has the stand-ins for
+/// the other systems.)
+#[cfg(windows)]
+mod windows {
+    #[unsafe(no_mangle)]
+    extern "C" fn Bun__lockThreadSuspensionForExit() {}
+    #[unsafe(no_mangle)]
+    extern "C" fn WTFSetAbortReporter(_reporter: Option<extern "C" fn()>) {}
+}
+
 /// Appends `s` as a JSON string literal.
 fn json_string(out: &mut String, s: &str) {
     out.push('"');
@@ -50,8 +61,8 @@ fn json_string(out: &mut String, s: &str) {
 }
 
 fn check(project: &[u8], ts_lib_dir: Option<&[u8]>, threads: u32) -> String {
-    // The main thread's stack is at least 8 MB on Linux, as for `bun-sema`.
-    bun_sema_standalone::native::set_stack_size(7 << 20);
+    // The main thread's stack is at least 8 MB on Linux, as for `bun-sema`. On Windows it's 1 MB by default.
+    bun_sema_standalone::native::set_stack_size(if cfg!(windows) { 768 << 10 } else { 7 << 20 });
     let cwd = std::env::current_dir().unwrap().to_string_lossy().into_owned();
     let arguments: [&[u8]; 2] = [b"-p", project];
     let command_line = bun_sema_driver::parse_command_line(&arguments, cwd.as_bytes());

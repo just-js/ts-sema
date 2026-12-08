@@ -22,7 +22,7 @@
 // rustc peaks at about 3 GB for the bun_sema crate. --jobs 1 keeps it to one rustc. --nice, --cpus (taskset) and
 // --mem-floor (Linux: kill the build when MemAvailable drops below it, or on heavy major-fault thrash) are for small
 // machines. Each variant/flag set is a full rebuild in target/.
-import { execFileSync, spawn } from 'node:child_process'
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { copyFileSync, createWriteStream, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -73,9 +73,7 @@ const triple = opt('--target', rustcInfo.match(/^host: (.+)$/m)[1])
 const musl = triple.includes('musl')
 const windows = triple.includes('windows')
 if (windows && flag('--napi')) throw new Error('--napi is not supported on Windows yet')
-// Windows linkers resolve every symbol before they drop unused functions, so the references to Bun's C++ side have to be
-// gone before the link: rustc drops them with fat LTO (Bun's scripts/rust-test.ts does the same).
-const lto = opt('--lto', windows ? 'fat' : 'off')
+const lto = opt('--lto', 'off')
 // clang for MSVC targets: the DLL C runtime, which Rust's MSVC targets use, and lld.
 const msvcCompile = windows ? ['-fms-runtime-lib=dll'] : []
 const msvcLink = windows ? ['-fuse-ld=lld'] : []
@@ -207,6 +205,44 @@ const link = windows
   ? ['-Wl,/OPT:REF', ...nativeLibs.map(l => l.startsWith('/') ? `-Wl,${l}` : `-l${l.replace(/\.lib$/, '')}`),
       '-ladvapi32', '-lbcrypt', '-lshell32', '-luser32']
   : [darwin ? '-Wl,-dead_strip' : '-Wl,--gc-sections', ...nativeLibs]
+
+// Windows linkers resolve every symbol before they drop unused functions, so the references to Bun's C++ side fail the
+// link even though the checker never gets there (LTO doesn't help: Bun's #[no_mangle] functions count as used in a
+// staticlib). So: link once to list what is missing, add an object with a trapping stub for each, every one in a COMDAT
+// section that /OPT:REF can drop, and link again. A stub that is still in the map is reachable from the C ABI and needs a
+// real definition (capi/lib.rs has two), so that fails the build, as an undefined symbol does on Linux and macOS.
+if (windows) {
+  const dll = join(work, 'stubs-check.dll')
+  const map = join(work, 'stubs-check.map')
+  const tryLink = () => {
+    const [cmd, argv] = limited(CC, [...CFLAGS, ...msvcCompile, ...msvcLink, '-shared', '-o', dll, archive,
+      ...SYMBOLS.map(name => `-Wl,/EXPORT:${name}`), `-Wl,/MAP:${map}`, '-Wl,/errorlimit:0', ...LDFLAGS, ...link,
+      '-Wl,/OPT:NOICF'])
+    const r = spawnSync(cmd, argv, { encoding: 'utf8', env, maxBuffer: 256 << 20 })
+    if (r.error) throw r.error
+    return { ok: r.status === 0, text: r.stdout + r.stderr }
+  }
+  const first = tryLink()
+  const missing = [...new Set([...first.text.matchAll(/undefined symbol: (.+)/g)].map(m => m[1].trim()))]
+  if (!first.ok && !missing.length) throw new Error(`link failed:\n${first.text.slice(0, 20000)}`)
+  const odd = missing.filter(name => !/^[\w.$]+$/.test(name))
+  if (odd.length) throw new Error(`undefined symbols that are not plain C names:\n${odd.join('\n')}`)
+  if (missing.length) {
+    const trap = triple.startsWith('aarch64') ? 'brk #1' : 'ud2'
+    const source = join(work, 'stubs.s')
+    const object = join(work, 'stubs.o')
+    writeFileSync(source, missing.map(name =>
+      `.section .text,"xr",discard,"${name}"\n.globl "${name}"\n.p2align 4\n"${name}":\n  ${trap}\n`).join(''))
+    run(CC, [`--target=${triple}`, '-c', source, '-o', object], { stdio: 'inherit' })
+    run(AR, ['rs', archive, object])
+    const second = tryLink()
+    if (!second.ok) throw new Error(`link with stubs failed:\n${second.text.slice(0, 20000)}`)
+    const left = readFileSync(map, 'utf8').split('\n').filter(line => /stubs\.o\s*$/.test(line))
+      .map(line => line.trim().split(/\s+/)[1])
+    if (left.length) throw new Error(`missing symbols the C ABI can reach:\n${left.join('\n')}`)
+    log(`stubs for ${missing.length} missing symbols, none reachable`)
+  }
+}
 
 // Debug info: line tables for everything (capi/Cargo.toml's debug = "line-tables-only", Bun's; -g1 for the C), so a
 // crash in a release build maps to file:line with the debug asset. The shared library and the addon ship without
