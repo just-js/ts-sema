@@ -118,13 +118,13 @@ Each set of flags is a full rebuild: cargo keeps its artifacts per RUSTFLAGS in
 
 [`.github/workflows`](.github/workflows): `push.yml` builds and tests every
 push to `main` and every PR; `release.yml` runs on a release tag (see Releasing) and
-attaches to the release, for `x86_64`/`aarch64` Linux (gnu and musl) and macOS:
+attaches to the release, for `x86_64`/`aarch64` Linux (gnu and musl) and macOS, and `x86_64` Windows (MSVC):
 
 - `ts-sema-<target>.tar.gz`: one directory, `ts-sema-<target>/`, with `dist/`'s files: the static library, the
   shared library and `ts_sema.node` (all three without debug info, symbols kept), the header, `build.json`, `sbom.cdx.json`
 - `ts-sema-<target>-debug.tar.gz`: the debug info (line tables) split off them: `libts_sema.a` as built, to link
   with line tables in your own binary, and for the shared library and the addon `<file>.debug` (Linux) or
-  `<file>.dSYM` (macOS)
+  `<file>.dSYM` (macOS); not for Windows
 - `ts-sema-<target>.cdx.json`: the SBOM (CycloneDX 1.6, `sbom.js`): the crates compiled in, with licenses and
   checksums, Bun, typescript-go, mimalloc, the Rust standard library, and on musl the static libunwind in the addon
 
@@ -163,7 +163,7 @@ The tag push starts [release.yml](.github/workflows/release.yml):
 3. **verify** the published release from outside: `sha256sum -c`, `gh release verify`, and for every asset
    `gh release verify-asset` and `gh attestation verify` (this repository, `release.yml`, the tag, a
    GitHub-hosted runner)
-4. **npm**: lint the packages (`npm.js --lint`: publint, attw) and **stage** the six npm packages with npm trusted
+4. **npm**: lint the packages (`npm.js --lint`: publint, attw) and **stage** the eight npm packages with npm trusted
    publishing and provenance
 
 Nothing is public on npm until you approve each staged version with 2FA, platform packages first, the main one last:
@@ -189,7 +189,7 @@ node npm.js 0.0.3 --publish        # once the release run is green
 
 - **Immutable releases** must be on (repository Settings → General → Releases, "Enable release immutability"):
   the verify job's `gh release verify` fails on a release that isn't immutable, and then nothing is staged on npm.
-- **Versions** are independent semver, no `v` prefix; the tag, the GitHub release and all six npm packages share it.
+- **Versions** are independent semver, no `v` prefix; the tag, the GitHub release and all eight npm packages share it.
 - **`release.js`** sets `bindings/napi/package.json`'s version and commits it to `main` as
   `chore: release <version>` (`push.yml` ignores that file, so no push build), tags that commit and pushes `main`
   and the tag together (`--atomic`), then creates the draft release with the notes. A version with a `-` suffix
@@ -200,7 +200,8 @@ node npm.js 0.0.3 --publish        # once the release run is green
 - **`verify.js <version>`** downloads the release, checks `SHA256SUMS`, immutability and every asset's
   attestation (with `gh` installed, cryptographically: Sigstore signature, repository, workflow; without, only
   that GitHub has one), and with `--npm` installs the package, runs `npm audit signatures` and a check.
-- **Trusted publishing** needs, once per package on npmjs.com: Settings → Trusted publisher → GitHub Actions, user
+- **Trusted publishing** needs, once per package, which must exist already (publish a placeholder `0.0.0` by hand), `npm trust
+  github <package> --repo just-js/ts-sema --file release.yml --allow-stage-publish`, or on npmjs.com: Settings → Trusted publisher → GitHub Actions, user
   `just-js`, repository `ts-sema`, workflow `release.yml`, with "allow npm publish" **off** (CI can only stage,
   so a human approves every version).
 - **`npm.js`** needs an npm login with publish rights on `@beardsoft` (`npm login`). `--dry-run` first shows each
@@ -213,8 +214,8 @@ node npm.js 0.0.3 --publish        # once the release run is green
 ## npm
 
 `@beardsoft/ts-sema` (the N-API addon's JS API, `bindings/napi`) and one package per platform,
-`@beardsoft/ts-sema-{linux-x64,linux-x64-musl,linux-arm64,linux-arm64-musl,darwin-arm64}`, each a single
-`ts_sema.node`, which npm and Bun pick by `os`/`cpu`/`libc`. All six share the release's version.
+`@beardsoft/ts-sema-{linux-x64,linux-x64-musl,linux-arm64,linux-arm64-musl,darwin-arm64,darwin-x64,win32-x64}`, each a single
+`ts_sema.node`, which npm and Bun pick by `os`/`cpu`/`libc`. All eight share the release's version.
 
 ```sh
 node npm.js 0.0.1 --dry-run     # download + verify the release's assets, write dist/npm/, npm pack --dry-run
@@ -222,7 +223,7 @@ node npm.js 0.0.1 --publish     # same, then npm publish (platform packages firs
 ```
 
 `npm.js` checks every asset against the release's `SHA256SUMS`; each package carries `LICENSE`, Bun's and mimalloc's
-licenses and a `NOTICE` of what the addon contains. Intel macOS has no package yet.
+licenses and a `NOTICE` of what the addon contains.
 
 ## The C ABI
 
@@ -316,7 +317,7 @@ vulnerability reporting).
   (`persist-credentials: false`).
 
 **npm**
-- The six `@beardsoft/ts-sema*` packages are made from the attested release assets (each checked against
+- The eight `@beardsoft/ts-sema*` packages are made from the attested release assets (each checked against
   `SHA256SUMS`), linted (publint, attw), and **staged** from `release.yml` with **npm trusted publishing**: no npm
   token exists anywhere, and npm checks the workflow's OIDC identity. Direct publishing from CI is disabled; a
   maintainer approves every version with **2FA** before it becomes public.

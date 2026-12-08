@@ -33,8 +33,10 @@ npm (and Bun) install only the package for your machine, chosen by `os`/`cpu`/`l
 | Linux arm64, glibc | `@beardsoft/ts-sema-linux-arm64` |
 | Linux arm64, musl (Alpine) | `@beardsoft/ts-sema-linux-arm64-musl` |
 | macOS arm64 (Apple silicon) | `@beardsoft/ts-sema-darwin-arm64` |
+| macOS x64 (Intel) | `@beardsoft/ts-sema-darwin-x64` |
+| Windows x64 | `@beardsoft/ts-sema-win32-x64` |
 
-Not yet: Windows, Intel macOS. Requires Node 18+ or Bun. Each platform package is one ~15 MB file
+Not yet: Windows arm64. Requires Node 18+ or Bun (on Windows tested with Node only). Each platform package is one ~15 MB file
 (`ts_sema.node`, ~6 MB to download), with no dependencies and no install scripts. Don't install with
 `--omit=optional` (`--no-optional`): the binary comes as an optional dependency.
 
@@ -124,7 +126,8 @@ which can load ES modules. TypeScript types are included.
 
 | @beardsoft/ts-sema | TypeScript | Bun's checker |
 | --- | --- | --- |
-| 0.0.1 | 7.0.2 | Bun 1.4.4 (`1917b1a`) |
+| 0.0.5 | 7.0.2 | Bun 1.4.6, before its release (`7b6f749`) |
+| 0.0.1 - 0.0.4 | 7.0.2 | Bun 1.4.4 (`1917b1a`) |
 
 Diagnostics are those of `bun check` at that Bun version (a port of typescript-go at that TypeScript version).
 

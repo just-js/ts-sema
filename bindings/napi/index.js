@@ -26,8 +26,8 @@ function isMusl () {
 
 function platformPackage () {
   const arch = { x64: 'x64', arm64: 'arm64' }[process.arch]
-  const os = { linux: 'linux', darwin: 'darwin' }[process.platform]
-  if (!arch || !os) throw new Error(`ts-sema: no build for ${process.platform}-${process.arch}`)
+  const os = { linux: 'linux', darwin: 'darwin', win32: 'win32' }[process.platform]
+  if (!arch || !os || (os === 'win32' && arch !== 'x64')) throw new Error(`ts-sema: no build for ${process.platform}-${process.arch}`)
   return `@beardsoft/ts-sema-${os}-${arch}${isMusl() ? '-musl' : ''}`
 }
 

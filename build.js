@@ -8,7 +8,7 @@
 //                  without it (symbols kept): libts_sema.a as built, <file>.debug (Linux, found through the binary's
 //                  gnu-debuglink or build-id) or <file>.dSYM (macOS)
 //   sbom.cdx.json  the CycloneDX SBOM of what dist/ contains (sbom.js)
-// On Windows (MSVC targets; experimental): ts_sema.lib, ts_sema.dll and its import library
+// On Windows (MSVC targets): ts_sema.lib, ts_sema.dll and its import library
 // ts_sema.dll.lib, debug info not split off. Needs CC=clang and AR=llvm-ar.
 //
 //   node build.js [--variant mimalloc|plain] [--target <triple>] [--toolchain <rustup toolchain>] [--jobs <n>]

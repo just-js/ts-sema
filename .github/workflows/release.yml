@@ -87,7 +87,7 @@ jobs:
   # trusted publishing: no npm token (npm checks this workflow's OIDC identity), a provenance attestation per package,
   # and nothing public until a maintainer approves each staged version with 2FA (npmjs.com, or npm stage list +
   # npm stage approve <id>). Needs a trusted publisher (GitHub Actions, just-js/ts-sema, release.yml, "allow npm
-  # publish" off) on each of the six packages, npm 11.15.0+ and Node 22.14+. A prerelease goes to "next".
+  # publish" off) on each of the eight packages, npm 11.15.0+ and Node 22.14+. A prerelease goes to "next".
   npm:
     needs: verify
     runs-on: ubuntu-24.04
@@ -111,7 +111,7 @@ jobs:
           npm ci --prefix release-tools --ignore-scripts --no-audit --no-fund
           release-tools/node_modules/.bin/npm --version
 
-      # npm.js writes the six packages to dist/npm/ from the verified release assets, and lints them (publint, attw):
+      # npm.js writes the eight packages to dist/npm/ from the verified release assets, and lints them (publint, attw):
       # any finding stops the job before anything is staged.
       - name: packages
         run: |

@@ -20,8 +20,7 @@
 // a platform package its target's SBOM from the release (ts-sema-<target>.cdx.json), the main package one of its
 // platform packages and, as build-time only components, the release tools of release-tools/package-lock.json.
 // --approve lists the staged versions of <version> (npm stage list --json) and approves them in order; npm asks
-// for the 2FA code. Needs Node 20+, tar and, to publish or approve, an npm login with rights on @beardsoft. Intel macOS
-// has no addon build, so no package.
+// for the 2FA code. Needs Node 20+, tar and, to publish or approve, an npm login with rights on @beardsoft.
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -49,7 +48,9 @@ const TARGETS = {
   'x86_64-unknown-linux-musl': { suffix: 'linux-x64-musl', os: 'linux', cpu: 'x64', libc: 'musl' },
   'aarch64-unknown-linux-gnu': { suffix: 'linux-arm64', os: 'linux', cpu: 'arm64', libc: 'glibc' },
   'aarch64-unknown-linux-musl': { suffix: 'linux-arm64-musl', os: 'linux', cpu: 'arm64', libc: 'musl' },
-  'aarch64-apple-darwin': { suffix: 'darwin-arm64', os: 'darwin', cpu: 'arm64' }
+  'aarch64-apple-darwin': { suffix: 'darwin-arm64', os: 'darwin', cpu: 'arm64' },
+  'x86_64-apple-darwin': { suffix: 'darwin-x64', os: 'darwin', cpu: 'x64' },
+  'x86_64-pc-windows-msvc': { suffix: 'win32-x64', os: 'win32', cpu: 'x64' }
 }
 // What ts_sema.node contains, besides our code (LICENSE): the licenses ship in every package.
 const NOTICE = `ts_sema.node contains, besides ts-sema's own code (LICENSE, MIT):
@@ -114,7 +115,7 @@ const out = join(root, 'dist/npm')
 rmSync(out, { recursive: true, force: true })
 const licenses = { LICENSE: join(root, 'LICENSE'), 'LICENSE-bun.md': join(root, 'vendor/bun/LICENSE.md'),
   'LICENSE-mimalloc': join(root, 'vendor/mimalloc/LICENSE') }
-// Shared metadata for all six packages.
+// Shared metadata for all the packages.
 const common = {
   version,
   author: 'Andrew Johnston',

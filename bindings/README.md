@@ -26,8 +26,8 @@ Built by `node build.js --napi` (with `--test` it also runs `napi/test.mjs`):
 plain `cc` against the vendored `vendor/node-api-headers`, no node-gyp. Types
 in `napi/index.d.ts`. `index.js` loads the addon from `TS_SEMA_NODE`, a
 `ts_sema.node` next to it, or the platform package
-`@beardsoft/ts-sema-<platform>-<arch>[-musl]` (npm publishing: to do). Checks
-run one at a time within a process. Not on Windows yet.
+`@beardsoft/ts-sema-<platform>-<arch>[-musl]`. Checks
+run one at a time within a process.
 
 The same `ts_sema.node` is also a plain shared library: it exports
 `bun_sema_check`/`bun_sema_free`, and its N-API references are weak, so it
