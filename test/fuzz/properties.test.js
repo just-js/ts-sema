@@ -116,9 +116,11 @@ const nastyString = fc.string({
     '\u2029', '\ufeff', '/', '\'', '`', '$', '{', '}'), fc.string({ unit: 'binary', minLength: 1, maxLength: 1 })),
   maxLength: 40
 })
-// File names that are fine on Linux and macOS but awkward for escaping: quotes, spaces, '#', Unicode.
+// File names that are fine on the system but awkward for escaping: quotes (Windows has no " in names), spaces, '#',
+// Unicode.
 const fileName = fc.string({
-  unit: fc.constantFrom(...[...'abcXYZ019 _-.\'"#$%&()+,;=@[]^`{}~éñ漢字😀']),
+  unit: fc.constantFrom(...[...'abcXYZ019 _-.\'"#$%&()+,;=@[]^`{}~éñ漢字😀']
+    .filter(c => process.platform !== 'win32' || c !== '"')),
   minLength: 1,
   maxLength: 16
 }).filter(n => n.trim() === n && !n.startsWith('.') && !n.startsWith('-'))

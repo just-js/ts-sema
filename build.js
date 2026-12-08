@@ -8,7 +8,7 @@
 //                  without it (symbols kept): libts_sema.a as built, <file>.debug (Linux, found through the binary's
 //                  gnu-debuglink or build-id) or <file>.dSYM (macOS)
 //   sbom.cdx.json  the CycloneDX SBOM of what dist/ contains (sbom.js)
-// On Windows (MSVC targets; experimental, no --napi yet): ts_sema.lib, ts_sema.dll and its import library
+// On Windows (MSVC targets; experimental): ts_sema.lib, ts_sema.dll and its import library
 // ts_sema.dll.lib, debug info not split off. Needs CC=clang and AR=llvm-ar.
 //
 //   node build.js [--variant mimalloc|plain] [--target <triple>] [--toolchain <rustup toolchain>] [--jobs <n>]
@@ -72,7 +72,6 @@ const rustcInfo = run('rustc', ['-vV'])
 const triple = opt('--target', rustcInfo.match(/^host: (.+)$/m)[1])
 const musl = triple.includes('musl')
 const windows = triple.includes('windows')
-if (windows && flag('--napi')) throw new Error('--napi is not supported on Windows yet')
 const lto = opt('--lto', 'off')
 // clang for MSVC targets: the DLL C runtime, which Rust's MSVC targets use, and lld.
 const msvcCompile = windows ? ['-fms-runtime-lib=dll'] : []
@@ -369,7 +368,12 @@ if (flag('--napi')) {
   const exported = ['napi_register_module_v1', 'node_api_module_get_api_version_v1', ...SYMBOLS]
   const sources = [`-I${join(root, 'vendor/node-api-headers/include')}`, `-I${join(root, 'capi/include')}`,
     join(root, 'bindings/napi/ts_sema_napi.c'), archive]
-  if (darwin) {
+  if (windows) {
+    // /IMPLIB: clang's default would be dist/ts_sema.lib, over the static library.
+    run(...limited(CC, [...CFLAGS, ...msvcCompile, ...msvcLink, '-O2', '-shared', '-o', addon, ...sources,
+      ...exported.map(name => `-Wl,/EXPORT:${name}`), `-Wl,/IMPLIB:${join(work, 'ts_sema.node.lib')}`, ...LDFLAGS,
+      ...napiLink]), { stdio: 'inherit' })
+  } else if (darwin) {
     const list = join(work, 'napi.exports')
     writeFileSync(list, exported.map(e => `_${e}`).join('\n') + '\n')
     run(...limited(CC, [...CFLAGS, '-O2', '-g1', '-bundle', '-undefined', 'dynamic_lookup', '-o', addon, ...sources,
@@ -381,7 +385,7 @@ if (flag('--napi')) {
       ...LDFLAGS, ...napiLink]), { stdio: 'inherit' })
   }
   log(`ts_sema.node linked (static: ${Object.values(statics).filter(Boolean).join(' ') || 'none'})`)
-  splitDebug(addon)
+  if (!windows) splitDebug(addon)
   for (const [lib, path] of Object.entries(statics)) {
     if (path && link.includes(lib)) linkedStatic[lib.slice(2)] = { path, ...ownerPackage(path) }
   }

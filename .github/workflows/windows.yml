@@ -1,12 +1,12 @@
-# Windows, experimental: the static library, the DLL and the smoke test. A workflow of its own, so that it can't fail the
-# push build or hold up a release (release.yml uses build.yml). No Node addon yet, and no release assets.
+# Windows, experimental: the static library, the DLL, the Node addon and the tests. A workflow of its own, so that it can't fail the
+# push build or hold up a release (release.yml uses build.yml). No release assets or npm package yet.
 name: windows
 on:
   push:
     branches: [main]
-    paths-ignore: ['**.md', 'LICENSE', 'bindings/**']
+    paths-ignore: ['**.md', 'LICENSE', 'bindings/napi/package.json']
   pull_request:
-    paths-ignore: ['**.md', 'LICENSE', 'bindings/**']
+    paths-ignore: ['**.md', 'LICENSE', 'bindings/napi/package.json']
   workflow_dispatch:
 
 permissions:
@@ -43,7 +43,13 @@ jobs:
         env:
           CC: clang
           AR: llvm-ar
-        run: node build.js --toolchain "$TOOLCHAIN" --target x86_64-pc-windows-msvc --shared --test
+        run: node build.js --toolchain "$TOOLCHAIN" --target x86_64-pc-windows-msvc --shared --napi --test
+
+      - name: property tests
+        run: |
+          export TS_SEMA_NODE="$(cygpath -w "$PWD/dist/ts_sema.node")"
+          npm ci --prefix test/fuzz --ignore-scripts --no-audit --no-fund
+          node --test test/fuzz/properties.test.js
 
       - name: cargo log
         if: failure()

@@ -7,7 +7,7 @@
 //   builtinLib(name)                    -> a built-in lib file's text, or null; with no name, a JSON array of names
 //
 // The same file is also a plain shared library for any FFI: it exports bun_sema_check/bun_sema_free (ts_sema.h), and
-// its references to N-API are weak, so dlopen succeeds in processes without N-API (Python ctypes, C, RTLD_NOW); the
+// its references to N-API are weak (on Windows: looked up at run time), so dlopen succeeds in processes without N-API (Python ctypes, C, RTLD_NOW); the
 // napi_* functions are only called when Node or Bun loads it as an addon.
 //
 // project: a tsconfig.json or its directory. libDir: a directory of lib.*.d.ts files, or null/undefined/"" for the
@@ -15,11 +15,89 @@
 // hasn't been tested with concurrent checks in one process.
 #define NAPI_VERSION 8
 #include <node_api.h>
-#include <pthread.h>
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
 #include "ts_sema.h"
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+
+static SRWLOCK lock = SRWLOCK_INIT;
+#define LOCK() AcquireSRWLockExclusive(&lock)
+#define UNLOCK() ReleaseSRWLockExclusive(&lock)
+
+// Windows has no weak references to another module: every N-API function used below is a pointer, looked up by name when
+// the addon is initialized, in the program (node.exe, bun.exe, deno.exe, ...) or the DLL Node is in. So the file needs no
+// import library, doesn't depend on the program's name, and loads without N-API too.
+#define NAPI_FUNCTIONS(X) \
+  X(napi_create_async_work) \
+  X(napi_create_error) \
+  X(napi_create_promise) \
+  X(napi_create_string_utf8) \
+  X(napi_define_properties) \
+  X(napi_delete_async_work) \
+  X(napi_get_cb_info) \
+  X(napi_get_last_error_info) \
+  X(napi_get_value_string_utf8) \
+  X(napi_get_value_uint32) \
+  X(napi_queue_async_work) \
+  X(napi_reject_deferred) \
+  X(napi_resolve_deferred) \
+  X(napi_throw_error) \
+  X(napi_throw_type_error) \
+  X(napi_typeof) \
+  X(napi_get_array_length) \
+  X(napi_get_element) \
+  X(napi_get_null) \
+  X(napi_is_exception_pending) \
+  X(napi_get_undefined)
+#define POINTER(name) static __typeof__(&name) p_##name;
+NAPI_FUNCTIONS(POINTER)
+
+static void *find_napi(const char *name) {
+  HMODULE modules[] = { GetModuleHandleW(NULL), GetModuleHandleW(L"libnode.dll"), GetModuleHandleW(L"node.dll") };
+  for (size_t i = 0; i < sizeof(modules) / sizeof(modules[0]); i++) {
+    void *function = modules[i] ? (void *)GetProcAddress(modules[i], name) : NULL;
+    if (function) return function;
+  }
+  return NULL;
+}
+
+static bool load_napi(void) {
+#define LOAD(name) if (!(p_##name = (__typeof__(p_##name))find_napi(#name))) return false;
+  NAPI_FUNCTIONS(LOAD)
+  return true;
+}
+
+#define napi_create_async_work p_napi_create_async_work
+#define napi_create_error p_napi_create_error
+#define napi_create_promise p_napi_create_promise
+#define napi_create_string_utf8 p_napi_create_string_utf8
+#define napi_define_properties p_napi_define_properties
+#define napi_delete_async_work p_napi_delete_async_work
+#define napi_get_cb_info p_napi_get_cb_info
+#define napi_get_last_error_info p_napi_get_last_error_info
+#define napi_get_value_string_utf8 p_napi_get_value_string_utf8
+#define napi_get_value_uint32 p_napi_get_value_uint32
+#define napi_queue_async_work p_napi_queue_async_work
+#define napi_reject_deferred p_napi_reject_deferred
+#define napi_resolve_deferred p_napi_resolve_deferred
+#define napi_throw_error p_napi_throw_error
+#define napi_throw_type_error p_napi_throw_type_error
+#define napi_typeof p_napi_typeof
+#define napi_get_array_length p_napi_get_array_length
+#define napi_get_element p_napi_get_element
+#define napi_get_null p_napi_get_null
+#define napi_is_exception_pending p_napi_is_exception_pending
+#define napi_get_undefined p_napi_get_undefined
+#else
+#include <pthread.h>
+
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+#define LOCK() pthread_mutex_lock(&lock)
+#define UNLOCK() pthread_mutex_unlock(&lock)
 
 // Every N-API function used below: weak references (null when no N-API host is loaded).
 #pragma weak napi_create_async_work
@@ -43,8 +121,7 @@
 #pragma weak napi_get_null
 #pragma weak napi_is_exception_pending
 #pragma weak napi_get_undefined
-
-static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+#endif
 
 #define CALL(env, call)                                                   \
   do {                                                                    \
@@ -124,9 +201,9 @@ static int read_args(napi_env env, napi_callback_info info, args_t *a) {
 
 // The report, or NULL. The caller frees it with bun_sema_free.
 static char *run_check(args_t *a, size_t *len) {
-  pthread_mutex_lock(&lock);
+  LOCK();
   char *report = bun_sema_check(a->project, a->lib_dir, a->threads, len);
-  pthread_mutex_unlock(&lock);
+  UNLOCK();
   return report;
 }
 
@@ -277,6 +354,9 @@ static napi_value builtin_lib(napi_env env, napi_callback_info info) {
 }
 
 NAPI_MODULE_INIT() {
+#ifdef _WIN32
+  if (!load_napi()) return NULL;
+#endif
   napi_property_descriptor props[] = {
     { "checkSync", NULL, check_sync, NULL, NULL, NULL, napi_enumerable, NULL },
     { "check", NULL, check_async, NULL, NULL, NULL, napi_enumerable, NULL },
