@@ -15,9 +15,11 @@ path = "lib.rs"
 crate-type = ["staticlib"]
 
 [dependencies]
+bun_sema = { path = "../vendor/bun/src/sema" }
 bun_sema_driver = { path = "../vendor/bun/src/sema/driver" }
 bun_zstd = { path = "../vendor/bun/src/zstd" }
 bun_alloc = { path = "../vendor/bun/src/bun_alloc" }
+bun_threading = { path = "../vendor/bun/src/threading" }
 # The stand-ins for the native symbols Bun's C/C++ side provides (mimalloc, simdutf, ...), as in `bun-sema`.
 bun_sema_standalone = { path = "../vendor/bun/src/sema/standalone" }
 

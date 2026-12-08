@@ -57,7 +57,7 @@ const NOTICE = `ts_sema.node contains, besides ts-sema's own code (LICENSE, MIT)
   lists the code Bun includes). The checker is a port of typescript-go (https://github.com/microsoft/typescript-go,
   Apache-2.0) and carries TypeScript's diagnostic messages and lib.*.d.ts files (Apache-2.0).
 - Bun's mimalloc fork (https://github.com/oven-sh/mimalloc, MIT; LICENSE-mimalloc).
-- zstd's libzstd, linked statically (https://github.com/facebook/zstd, BSD-3-Clause).
+- Bun's zstd codec, derived from zstd (https://github.com/facebook/zstd, BSD-3-Clause).
 - On musl builds, LLVM's libunwind, linked statically (https://llvm.org, Apache-2.0 WITH LLVM-exception).
 - The Rust standard library (https://github.com/rust-lang/rust, MIT OR Apache-2.0).
 `

@@ -52,7 +52,7 @@ const AR = process.env.AR || 'ar'
 const OBJCOPY = process.env.OBJCOPY || 'objcopy'
 // Extra C flags for mimalloc, e.g. "-arch x86_64" when building for Intel macOS on Apple silicon.
 const CFLAGS = (process.env.CFLAGS || '').split(' ').filter(Boolean)
-// Extra linker flags for --shared and --test, e.g. "-L/opt/homebrew/lib" for libzstd.
+// Extra linker flags for --shared, --napi and --test, e.g. "-L<dir>" for libunwind.
 const LDFLAGS = (process.env.LDFLAGS || '').split(' ').filter(Boolean)
 
 const env = { ...process.env }
@@ -185,10 +185,10 @@ if (extraObjects.length) run(AR, ['rs', archive, ...extraObjects])
 copyFileSync(join(root, 'capi/include/ts_sema.h'), join(dist, 'ts_sema.h'))
 // What an embedder links besides the archive: dead-code elimination, which is required (the archive refers to ~760
 // symbols of Bun's C/C++ side, uWebSockets, BoringSSL, ..., from code the checker never reaches; rustc itself always
-// links with it), libzstd, which Bun's zstd crate binds, and rustc's native-static-libs.
+// links with it), and rustc's native-static-libs.
 const darwin = triple.includes('apple')
 const nativeLibs = readFileSync(logFile, 'utf8').match(/native-static-libs: (.*)$/m)?.[1].trim().split(/\s+/) || []
-const link = [darwin ? '-Wl,-dead_strip' : '-Wl,--gc-sections', '-lzstd', ...nativeLibs.filter(l => l !== '-lzstd')]
+const link = [darwin ? '-Wl,-dead_strip' : '-Wl,--gc-sections', ...nativeLibs]
 
 // Debug info: line tables for everything (capi/Cargo.toml's debug = "line-tables-only", Bun's; -g1 for the C), so a
 // crash in a release build maps to file:line with the debug asset. The shared library and the addon ship without
@@ -252,9 +252,9 @@ if (flag('--shared') && darwin) {
 
 // --napi: bindings/napi/ts_sema_napi.c as dist/ts_sema.node, an N-API addon for Node, Bun and Deno, with the archive
 // linked in. No node-gyp: plain cc against vendor/node-api-headers. The napi_* functions stay undefined and resolve
-// from the host process at load time (macOS: -undefined dynamic_lookup). libzstd (and on musl
-// LLVM's libunwind) go in statically when the .a can be found (ZSTD_STATIC / UNWIND_STATIC, the compiler's search
-// path, or LDFLAGS' -L directories), so the addon needs nothing installed; else the -l flag, with a warning.
+// from the host process at load time (macOS: -undefined dynamic_lookup). On musl, LLVM's
+// libunwind goes in statically when the .a can be found (UNWIND_STATIC, the compiler's search path, or LDFLAGS' -L
+// directories), so the addon needs nothing installed; else the -l flag, with a warning.
 function findStatic (name, env) {
   if (process.env[env]) return process.env[env]
   try {
@@ -299,7 +299,7 @@ function ownerPackage (path) {
 const linkedStatic = {}
 const addon = join(dist, 'ts_sema.node')
 if (flag('--napi')) {
-  const statics = { '-lzstd': findStatic('libzstd.a', 'ZSTD_STATIC'), '-lunwind': findStatic('libunwind.a', 'UNWIND_STATIC') }
+  const statics = { '-lunwind': findStatic('libunwind.a', 'UNWIND_STATIC') }
   for (const [lib, path] of Object.entries(statics)) {
     if (!path && link.includes(lib)) log(`warning: no static ${lib.slice(2)} found, ts_sema.node will need the system's`)
   }

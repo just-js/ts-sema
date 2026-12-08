@@ -20,7 +20,7 @@ jobs:
         include:
           # musl targets build natively in Alpine, with `docker run` for the build step only (as lo's musl jobs do):
           # JavaScript actions (checkout, upload, attest) don't run inside Alpine containers on arm64. The smoke test
-          # links with the build host's libzstd, so it runs where the target is the host's own.
+          # runs where the target is the host's own.
           - target: x86_64-unknown-linux-gnu
             runs-on: ubuntu-24.04
             cc: gcc
@@ -41,13 +41,10 @@ jobs:
             runs-on: macos-15
             cc: clang
             test: true
-          # Intel macOS, cross-built on Apple silicon (as lo's mac-x64 build is). No test, shared library or addon:
-          # Homebrew's libzstd there is arm64 only, so nothing x86_64 can be linked (the static archive is fine).
           - target: x86_64-apple-darwin
-            runs-on: macos-15
+            runs-on: macos-15-intel
             cc: clang
-            cflags: -arch x86_64
-            no-shared: true
+            test: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -60,15 +57,9 @@ jobs:
           echo "TOOLCHAIN=$(node -p "require('./upstream.json').rust_toolchain")" >> "$GITHUB_ENV"
           echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
 
-      - name: system packages and rust
+      - name: install rust
         if: ${{ !matrix.alpine }}
         run: |
-          if [ "$RUNNER_OS" = Linux ]; then
-            sudo apt-get update -q
-            sudo apt-get install -y -q libzstd-dev
-          else
-            brew install zstd
-          fi
           rustup toolchain install "$TOOLCHAIN" --profile minimal --target ${{ matrix.target }}
 
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -82,24 +73,22 @@ jobs:
         if: ${{ !matrix.alpine }}
         env:
           CC: ${{ matrix.cc }}
-          CFLAGS: ${{ matrix.cflags }}
-          LDFLAGS: ${{ runner.os == 'macOS' && '-L/opt/homebrew/lib' || '' }}
         run: |
-          node build.js --toolchain "$TOOLCHAIN" --target ${{ matrix.target }} ${{ !matrix.no-shared && '--shared --napi' || '' }} ${{ matrix.test && '--test' || '' }}
+          node build.js --toolchain "$TOOLCHAIN" --target ${{ matrix.target }} --shared --napi ${{ matrix.test && '--test' || '' }}
 
       # The property tests of our layer (test/fuzz, fast-check pinned by hash in its package-lock.json), against the
-      # addon just built. Not on Intel macOS, which has no addon.
+      # addon just built.
       - name: property tests
-        if: ${{ !matrix.alpine && !matrix.no-shared }}
+        if: ${{ !matrix.alpine }}
         env:
           TS_SEMA_NODE: ${{ github.workspace }}/dist/ts_sema.node
         run: |
           npm ci --prefix test/fuzz --ignore-scripts --no-audit --no-fund
           node --test test/fuzz/properties.test.js
 
-      # Alpine 3.23 (lo's musl image base): linux-headers for mimalloc; zstd-dev and llvm-libunwind-dev for the test
-      # (rustc's native-static-libs for the musl target are -lunwind -lc: LLVM's libunwind); their -static packages so
-      # ts_sema.node links them in and needs nothing installed; rustup for the nightly.
+      # Alpine 3.23 (lo's musl image base): linux-headers for mimalloc; llvm-libunwind-dev for the test
+      # (rustc's native-static-libs for the musl target are -lunwind -lc: LLVM's libunwind); its -static package so
+      # ts_sema.node links it in and needs nothing installed; rustup for the nightly.
       # The host's cargo registry is mounted, so actions/cache covers it too.
       - name: build (Alpine)
         if: ${{ matrix.alpine }}
@@ -107,7 +96,7 @@ jobs:
           mkdir -p ~/.cargo/registry
           docker run --rm -e TOOLCHAIN -e SOURCE_DATE_EPOCH -v "$PWD:/src" -v "$HOME/.cargo/registry:/root/.cargo/registry" -w /src \
             alpine:3.23 sh -euc '
-              apk add --no-cache build-base linux-headers nodejs npm zstd-dev zstd-static llvm-libunwind-dev llvm-libunwind-static rustup
+              apk add --no-cache build-base linux-headers nodejs npm llvm-libunwind-dev llvm-libunwind-static rustup
               rustup-init -y -q --profile minimal --default-toolchain "$TOOLCHAIN"
               . /root/.cargo/env
               CC=gcc node build.js --toolchain "$TOOLCHAIN" --target ${{ matrix.target }} --shared --napi --test

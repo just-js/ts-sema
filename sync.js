@@ -158,6 +158,7 @@ for (const [name, dir] of [['bun', 'vendor/bun'], ['mimalloc', 'vendor/mimalloc'
 // 5. codegen/, with Bun's own generators. BASE_PATH and CODEGEN_PATH are emptied: they hold the generating
 // machine's paths and are only read by Bun's debug "load from disk instead of embedding" path.
 const scripts = join(workBun, 'scripts/build')
+const { Graph } = await import(join(scripts, 'graph.ts'))
 const { generateBuildOptionsRs } = await import(join(scripts, 'buildOptionsRs.ts'))
 const { generateJsonByteClass } = await import(join(scripts, 'jsonByteClass.ts'))
 const { generateXmlByteClass } = await import(join(scripts, 'xmlByteClass.ts'))
@@ -168,9 +169,20 @@ const cfg = {
   codegenDir: codegen, cwd: workBun, version, revision: commit, nodejsVersion: NODEJS_VERSION,
   assertions: false, canary: false, canaryRevision: '0', fuzzilli: false
 }
-generateBuildOptionsRs(cfg)
-generateJsonByteClass(cfg)
-generateXmlByteClass(cfg)
+// The generators add files to Bun's build graph; writeFiles() writes them.
+const graph = new Graph({ buildDir: codegen })
+generateBuildOptionsRs(graph, cfg)
+generateJsonByteClass(graph, cfg)
+generateXmlByteClass(graph, cfg)
+graph.writeFiles()
+// removable_features.rs (bun_removable_features) has a generator script of its own, which also writes a C++ header and
+// a JSON file that only Bun's build reads.
+const generated = join(work, 'codegen')
+rmSync(generated, { recursive: true, force: true })
+mkdirSync(generated, { recursive: true })
+run(process.execPath, [join(workBun, 'src/codegen/generate-removable-features.ts'), workBun, generated],
+  { stdio: 'inherit' })
+cpSync(join(generated, 'removable_features.rs'), join(codegen, 'removable_features.rs'))
 const optionsFile = join(codegen, 'build_options.rs')
 writeFileSync(optionsFile, readFileSync(optionsFile, 'utf8')
   .replace(/^(pub const (?:BASE|CODEGEN)_PATH: &\[u8\] = ).*;$/gm, '$1"".as_bytes();'))

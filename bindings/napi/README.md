@@ -173,6 +173,6 @@ Or everything at once from a clone of [just-js/ts-sema](https://github.com/just-
 ## License
 
 MIT for ts-sema's own code. The binary contains Bun's checker (MIT), which is a port of typescript-go and carries
-TypeScript's messages and lib files (Apache-2.0), plus mimalloc (MIT), zstd (BSD-3-Clause) and, on musl, LLVM's
+TypeScript's messages and lib files (Apache-2.0), plus mimalloc (MIT), code derived from zstd (BSD-3-Clause) and, on musl, LLVM's
 libunwind; `NOTICE` and the `LICENSE*` files in each package list them. Source, build and issues:
 [github.com/just-js/ts-sema](https://github.com/just-js/ts-sema).

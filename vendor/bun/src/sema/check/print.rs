@@ -93,7 +93,7 @@ impl Checker<'_, '_> {
                 return None;
             }
             // `GetElementOrPropertyAccessName`, or else the whole left-hand side.
-            ExprKind::Assign { target, .. } => match hir[target].kind {
+            ExprKind::Assign { target, .. } => match hir.checked_kind(target) {
                 ExprKind::Dot { .. } if !is_private_name_at(hir, hir.name_pos(target)) => {
                     return Some(self.span_of_token(file, hir.name_pos(target)));
                 }
@@ -612,18 +612,20 @@ pub(super) fn type_to_string_with(
     checker.serialization_level += u32::from(counts);
     checker.printing_closes_cycles = counts;
     checker.printing_floors.push(checker.stack.len());
-    let (enclosing_declaration, enclosing_expression) = enclosing_declaration.unzip();
-    let text = with_printer(checker, enclosing_declaration, None, flags, |printer| {
-        printer.enclosing_expression = enclosing_expression;
-        printer.type_to_node(ty).text
-    });
-    checker.printing_floors.pop();
-    checker.serialization_level -= u32::from(counts);
     let maximum = 2 * if no_truncation {
         NO_TRUNCATION_MAXIMUM_TRUNCATION_LENGTH
     } else {
         DEFAULT_MAXIMUM_TRUNCATION_LENGTH
     };
+    let (enclosing_declaration, enclosing_expression) = enclosing_declaration.unzip();
+    let text = with_printer(checker, enclosing_declaration, None, flags, |printer| {
+        printer.enclosing_expression = enclosing_expression;
+        // `deep_clone` makes a text at most this many times as short.
+        printer.longest_text = maximum * ELIDED.len().div_ceil(b"any".len());
+        printer.type_to_node(ty).text
+    });
+    checker.printing_floors.pop();
+    checker.serialization_level -= u32::from(counts);
     if text.len() < maximum {
         return text;
     }
@@ -667,6 +669,7 @@ fn with_printer<'p, T>(
     let indent = (checker.declaration_indent).filter(|_| flags & MULTILINE_OBJECT_LITERALS != 0);
     let result = {
         let mut printer = Printer {
+            stack_in_use_below: checker.stack_in_use(),
             c: &mut *checker,
             flags,
             is_transformer: false,
@@ -675,6 +678,7 @@ fn with_printer<'p, T>(
             container_pos: usize::MAX,
             approximate_length: 0,
             truncating: false,
+            longest_text: usize::MAX,
             visited_types: Vec::new(),
             symbol_depth: Vec::new(),
             infer_type_parameters: Vec::new(),
@@ -891,7 +895,7 @@ impl OperatorPrecedence {
 
     /// `GetExpressionPrecedence` of `e` without the parentheses around it.
     fn for_expression(hir: &hir::File, e: ExprId) -> OperatorPrecedence {
-        match hir[e].kind {
+        match hir.checked_kind(e) {
             ExprKind::Spread(_) => OperatorPrecedence::Spread,
             ExprKind::Yield { .. } => OperatorPrecedence::Yield,
             ExprKind::Assign { .. } => OperatorPrecedence::Assignment,
@@ -1093,6 +1097,13 @@ pub(super) trait SymbolTracker<'p> {
     fn report(&mut self, c: &mut Checker<'p, '_>, report: Report);
     /// `ReportInferenceFallback` for `node` of `file`.
     fn report_inference_fallback(&mut self, c: &mut Checker<'p, '_>, file: FileId, node: hir::Node);
+    /// The same for the parameter name in the type predicate `node`.
+    fn report_predicate_parameter(
+        &mut self,
+        c: &mut Checker<'p, '_>,
+        file: FileId,
+        node: TypeNodeId,
+    );
     /// `ReportTruncationError`
     fn report_truncation_error(&mut self, c: &mut Checker<'p, '_>);
 }
@@ -1165,6 +1176,8 @@ struct OuterScope {
 /// `NodeBuilderImpl` and its `NodeBuilderContext`.
 struct Printer<'c, 'p, 's> {
     c: &'c mut Checker<'p, 's>,
+    /// `Checker::stack_in_use` when it began.
+    stack_in_use_below: isize,
     flags: u32,
     /// True if the output is what the declaration transformer produces for a node of the file
     /// (`visitDeclarationSubtree`), not what the node builder produces to print a type
@@ -1179,6 +1192,9 @@ struct Printer<'c, 'p, 's> {
     container_pos: usize,
     approximate_length: usize,
     truncating: bool,
+    /// Where the text of each type is cut. A text is written twice into that of `{ a: T, b: T }`, so whole texts could
+    /// be 2^n bytes long.
+    longest_text: usize,
     visited_types: Vec<TypeId>,
     symbol_depth: Vec<(Identity, u32)>,
     infer_type_parameters: Vec<TypeId>,
@@ -1220,8 +1236,8 @@ struct Printer<'c, 'p, 's> {
     /// type parameter. `None` for such a parameter after `instantiateSymbol`.
     fake_scope_type_parameters: Vec<(Vec<u8>, Option<TypeId>)>,
     /// The locals of the parameters' fake scope, as a value lookup finds them. `None` for a symbol
-    /// that `instantiateSymbol` created.
-    fake_scope_parameters: Vec<(Atom, Option<Sym>)>,
+    /// that `instantiateSymbol` created, and for a rest parameter that's expanded, which has the flag.
+    fake_scope_parameters: Vec<(Atom, Option<Sym>, bool)>,
 }
 
 /// `encodeUtf16EscapeSequence`
@@ -1622,6 +1638,8 @@ impl<'p, 's> Printer<'_, 'p, 's> {
     /// `typeToTypeNode`
     fn type_to_node(&mut self, ty: TypeId) -> Node {
         if self.c.is_stack_low_for_printing() {
+            self.c
+                .note_elided_for_lack_of_stack(self.stack_in_use_below);
             return self.elided_information_placeholder();
         }
         self.type_to_node_worker(ty)
@@ -1858,15 +1876,27 @@ impl<'p, 's> Printer<'_, 'p, 's> {
 
     /// `getTypeAliasForTypeLiteral`
     fn type_alias_for_type_literal(&self, ty: TypeId) -> Option<Sym> {
-        let TypeData::Anon {
-            origin: Origin::TypeLiteral(file, node),
-            ..
-        } = *self.c.data(ty)
-        else {
-            return None;
+        // A function type and a mapped type have the symbol of a type literal too.
+        let (file, node) = match self.c.data(ty) {
+            &TypeData::Anon {
+                origin: Origin::TypeLiteral(file, node) | Origin::Mapped(file, node),
+                ..
+            } => (file, node),
+            TypeData::Fns { decls, .. } => {
+                let &(file, func) = decls.first()?;
+                match self.c.bound(file).fns[func.idx()].owner {
+                    FnOwner::Type(node) => (file, node),
+                    _ => return None,
+                }
+            }
+            _ => return None,
         };
         let aliases = &self.c.hir(file).aliases;
         let index = aliases.iter().position(|alias| alias.ty == node)?;
+        // An `@typedef` is a `KindJSTypeAliasDeclaration`.
+        if aliases[index].flags.contains(Flags::REPARSED) {
+            return None;
+        }
         let symbol = self.c.bound(file).alias_symbol[index];
         symbol.is_some().then(|| self.c.files().sym(file, symbol))
     }
@@ -1989,7 +2019,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
     }
 
     /// `visitAndTransformType` from where `transform` has returned `node`.
-    fn end_type_visit(&mut self, visit: TypeVisit, node: Node) -> Node {
+    fn end_type_visit(&mut self, visit: TypeVisit, mut node: Node) -> Node {
         let TypeVisit {
             ty,
             identity,
@@ -1998,6 +2028,12 @@ impl<'p, 's> Printer<'_, 'p, 's> {
             previous_tracked_symbols,
             start_length,
         } = visit;
+        for text in node.texts() {
+            text.truncate(self.longest_text);
+        }
+        // It's only compared with a maximum, so it needn't grow to 2^n either.
+        self.approximate_length =
+            (self.approximate_length).min(2 * NO_TRUNCATION_MAXIMUM_TRUNCATION_LENGTH);
         let added_length = self.approximate_length.saturating_sub(start_length);
         let tracked_symbols =
             std::mem::replace(&mut self.tracked_symbols, previous_tracked_symbols);
@@ -2074,7 +2110,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
 
     /// `a`, `a.b.c`
     fn entity_name_text(&self, file: FileId, e: ExprId) -> Option<Vec<u8>> {
-        match self.c.hir(file)[e].kind {
+        match self.c.hir(file).checked_kind(e) {
             ExprKind::Ident(name) => Some(self.text(name)),
             ExprKind::Dot { obj, name, .. } => Some(cat! {
                 self.entity_name_text(file, obj)?, b".", self.text(name)
@@ -2360,7 +2396,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
             locals.push((name, SymFlags::TYPE_PARAMETER, symbol));
         }
         let type_parameters = locals.len();
-        for &(name, parameter) in self.fake_scope_parameters.iter().rev() {
+        for &(name, parameter, _) in self.fake_scope_parameters.iter().rev() {
             let mut parameters = locals[type_parameters..].iter();
             if !parameters.any(|local| local.0 == name) {
                 locals.push((name, SymFlags::FUNCTION_SCOPED_VARIABLE, parameter));
@@ -2589,7 +2625,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         let class = hir.class_of(hir.get_containing_class(hir.node(declaration)));
         let in_files_bound_before: usize = (files.order.iter())
             .skip(files.rank_of_file(file) as usize + 1)
-            .map(|&later| self.c.bound(later).classes_of_private_names.len())
+            .map(|&later| files.module(later).facts.private_name_class_count as usize)
             .sum();
         let mut in_file = self.c.bound(file).classes_of_private_names.iter();
         let id = in_files_bound_before + in_file.position(|&it| it == class).unwrap_or(0) + 1;
@@ -2616,15 +2652,16 @@ impl<'p, 's> Printer<'_, 'p, 's> {
 
     /// Returns the name of `symbol` among `getExportsOfSymbol(parent)`, or an empty name if it isn't there.
     fn name_among_exports(&mut self, parent: Sym, symbol: Sym) -> Vec<u8> {
-        let (atoms, exports) = (self.c.atoms(), self.c.exports_of_symbol(parent));
+        let atoms = self.c.atoms();
         let can_name = |name: Atom| name != known::export_equals && !atoms.is_symbol_name(name);
         let own = self.c.files().symbol(symbol).name;
         if can_name(own)
-            && let Some(&(_, exported)) = exports.iter().find(|export| export.0 == own)
+            && let Some(exported) = self.c.export_of_symbol(parent, own)
             && self.c.is_same_reference(exported, symbol)
         {
             return self.text_of_symbol_table_key(own, symbol);
         }
+        let exports = self.c.exports_of_symbol(parent);
         let mut results = Vec::new();
         for &(name, exported) in exports.iter() {
             if can_name(name) && self.c.is_same_reference(exported, symbol) {
@@ -3237,8 +3274,10 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         expanded_parameters: &[Option<(FileId, ParamId)>],
         type_parameters: &[TypeId],
         original_parameters: Option<&[Option<(FileId, ParamId)>]>,
-        is_instantiated: bool,
+        mapper: MapperId,
     ) -> OuterScope {
+        let is_instantiated = self.c.is_instantiating(mapper);
+        let maps_this_only = self.c.maps_this_only(mapper);
         let outer = OuterScope {
             type_parameter_names: self.type_parameter_names.len(),
             type_parameter_name_counts: self.type_parameter_name_counts.len(),
@@ -3281,15 +3320,18 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                     let symbol = self.c.files().sym(file, bound.pat_symbol[pat.idx()]);
                     // `instantiateSymbol` returns the symbol itself if its type can't contain type
                     // variables. `bindPattern` adds the symbols of the declarations.
-                    let is_declared_symbol = !is_instantiated || pat != hir[declaration].pat || {
-                        let declared = self.c.type_of_pat(file, pat);
-                        !self.c.types().object_flags(declared).intersects(
-                            ObjectFlags::COULD_CONTAIN_TYPE_VARIABLES
-                                | ObjectFlags::HAS_REVERSE_MAPPED,
-                        )
-                    };
-                    self.fake_scope_parameters
-                        .push((name, is_declared_symbol.then_some(symbol)));
+                    let is_declared_symbol = !is_instantiated
+                        || pat != hir[declaration].pat
+                        || maps_this_only && self.c.is_thisless_parameter(file, declaration)
+                        || {
+                            let declared = self.c.type_of_pat(file, pat);
+                            !self.c.types().object_flags(declared).intersects(
+                                ObjectFlags::COULD_CONTAIN_TYPE_VARIABLES
+                                    | ObjectFlags::HAS_REVERSE_MAPPED,
+                            )
+                        };
+                    let symbol = is_declared_symbol.then_some(symbol);
+                    (self.fake_scope_parameters).push((name, symbol, is_expanded));
                 }
             }
             for &type_parameter in type_parameters {
@@ -3832,15 +3874,12 @@ impl<'p, 's> Printer<'_, 'p, 's> {
             }
         }
         // `getNamedMembers`: what a class declares precedes what it inherits. Its shape already has that order.
-        let properties: Vec<Prop<'s>> = match self.c.data(ty) {
+        let properties: Vec<&Prop> = match self.c.data(ty) {
             TypeData::Ref { .. }
             | TypeData::Anon {
                 origin: Origin::ClassStatic(_),
                 ..
-            } => {
-                let arena = self.c.arena;
-                (shape.props.iter().map(|prop| prop.clone_in(arena))).collect()
-            }
+            } => shape.props.iter().collect(),
             _ => self.ordered_properties(&shape.props),
         };
         let (abstract_signatures, construct): (Vec<SigId>, Vec<SigId>) = construct
@@ -3881,14 +3920,22 @@ impl<'p, 's> Printer<'_, 'p, 's> {
 
     /// `propertySymbol.Flags&SymbolFlagsPrototype != 0` for a property of `owner`.
     fn is_prototype_property(&self, owner: TypeId, property: &Prop) -> bool {
-        self.c.is_prototype_of_class(property)
-            && matches!(
-                self.c.data(owner),
-                TypeData::Anon {
-                    origin: Origin::ClassStatic(_),
-                    ..
-                }
-            )
+        if !self.c.is_prototype_of_class(property) {
+            return false;
+        }
+        let is_of_class = matches!(
+            self.c.data(owner),
+            TypeData::Anon {
+                origin: Origin::ClassStatic(_),
+                ..
+            }
+        );
+        // `getSpreadSymbol` returns the symbol itself, unless the result is `readonly`.
+        let is_spread = matches!(property.source, PropSource::Type(instance)
+            if matches!(self.c.data(instance), TypeData::Ref { target, .. }
+                if self.c.files().flags(*target).contains(SymFlags::CLASS)));
+        let of_copies = PropFlags::READONLY | PropFlags::OPTIONAL;
+        is_of_class || is_spread && !property.flags.intersects(of_copies)
     }
 
     fn type_literal_to_node(
@@ -3897,7 +3944,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         call: &[SigId],
         construct: &[SigId],
         index: &[IndexInfo],
-        properties: &[Prop],
+        properties: &[&Prop],
         mapper: MapperId,
     ) -> Node {
         let saved_flags = self.flags;
@@ -4051,7 +4098,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         call: &[SigId],
         construct: &[SigId],
         index: &[IndexInfo],
-        properties: &[Prop],
+        properties: &[&Prop],
         mapper: MapperId,
     ) -> Vec<Vec<u8>> {
         let no_truncation = self.flags & NO_TRUNCATION != 0;
@@ -4100,7 +4147,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
             };
             elements.push(cat! { modifier, b"[", name, b": ", key.text, b"]: ", value.text, b";" });
         }
-        for (i, property) in properties.iter().enumerate() {
+        for (i, &property) in properties.iter().enumerate() {
             if self.flags & WRITE_CLASS_EXPRESSION_AS_TYPE_LITERAL != 0 {
                 if self.is_prototype_property(ty, property) {
                     continue;
@@ -4124,7 +4171,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                         b" more ...;"
                     });
                 }
-                let last = &properties[properties.len() - 1];
+                let last = properties[properties.len() - 1];
                 self.add_property_to_element_list(last, mapper, &mut elements);
                 break;
             }
@@ -4263,8 +4310,8 @@ impl<'p, 's> Printer<'_, 'p, 's> {
 
     /// `getNamedMembers` sorts with `compareSymbols`: by the position of the first declaration,
     /// then the ones without a declaration, by name.
-    fn ordered_properties(&mut self, props: &[Prop]) -> Vec<Prop<'s>> {
-        let mut keyed: Vec<((u8, (bool, u32, u32), &'p [u8]), &Prop)> =
+    fn ordered_properties<'a>(&mut self, props: &'a [Prop<'a>]) -> Vec<&'a Prop<'a>> {
+        let mut keyed: Vec<((u8, (bool, u32, u32), &'p [u8]), &'a Prop<'a>)> =
             Vec::with_capacity(props.len());
         for prop in props {
             let name = self.c.atoms().bytes(prop.name);
@@ -4274,8 +4321,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
             });
         }
         keyed.shared_sort_by(|a, b| a.0.cmp(&b.0));
-        let arena = self.c.arena;
-        (keyed.into_iter().map(|entry| entry.1.clone_in(arena))).collect()
+        keyed.into_iter().map(|entry| entry.1).collect()
     }
 
     /// Returns the syntax of the name in the declaration `literal_prop` of an object literal property.
@@ -4725,7 +4771,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                 Some((file, Decl::Expando(e) | Decl::ThisProperty(e))) => {
                     let hir = self.c.hir(file);
                     if let ExprKind::Assign { target, .. } = hir[e].kind
-                        && let ExprKind::Index { index, .. } = hir[target].kind
+                        && let ExprKind::Index { index, .. } = hir.checked_kind(target)
                         && !is_parenthesized(hir, index)
                         && is_property_access_entity_name_expression(hir, index)
                     {
@@ -5028,7 +5074,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                 Chain::No | Chain::Continue => b"",
             }
         };
-        let text = match hir[e].kind {
+        let text = match hir.checked_kind(e) {
             ExprKind::Ident(name) | ExprKind::PrivateIdentifier(name) => self.text(name),
             ExprKind::This => b"this".to_vec(),
             ExprKind::Super => b"super".to_vec(),
@@ -5037,7 +5083,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
             ExprKind::False => b"false".to_vec(),
             ExprKind::Number(_) | ExprKind::BigInt(_) => self.text_of_number_literal(file, e),
             ExprKind::String(value) => self.cloned_string_literal_text(file, value, hir[e].pos),
-            ExprKind::Regex => {
+            ExprKind::Regex { .. } => {
                 let raw_text = hir.text.get(hir[e].pos as usize..hir[e].end as usize)?;
                 raw_text.to_vec()
             }
@@ -5330,7 +5376,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                 let inner = *inner;
                 return self.signature_parameters(inner);
             }
-            SigData::Synth { params, .. } => {
+            SigData::Synth(SynthSig { params, .. }) => {
                 let mut list = Vec::with_capacity(params.len());
                 for (i, parameter) in params.iter().enumerate() {
                     let name = if parameter.name.is_some() {
@@ -5363,11 +5409,15 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         let hir = self.c.hir(file);
         let parameters = hir[func].params;
         let strict = self.c.p.files.options.strict_null_checks;
+        let maps_this_only = self.c.maps_this_only(mapper);
         let mut list = Vec::with_capacity(parameters.len());
         for (i, p) in parameters.iter().enumerate() {
             let parameter = &hir[p];
             let declared = self.c.type_of_param(file, p);
-            let mut ty = self.c.instantiate(declared, mapper);
+            let mut ty = match maps_this_only && self.c.is_thisless_parameter(file, p) {
+                true => declared,
+                false => self.c.instantiate(declared, mapper),
+            };
             let optional = self.c.is_optional_parameter(file, p);
             // `requiresAddingImplicitUndefined`: a parameter with an initializer that can't be
             // omitted accepts `undefined`.
@@ -5654,8 +5704,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         let declared = self.signature_parameters(signature);
         let expanded = self.expanded_parameters(&declared);
         let own_type_parameters = self.c.sig_type_params(signature).into_vec();
-        let is_instantiated = (self.c.sig_decl(signature))
-            .is_some_and(|declared| self.c.is_instantiating(declared.2));
+        let mapper = (self.c.sig_decl(signature)).map_or(MapperId::IDENTITY, |declared| declared.2);
         let declarations_of = |parameters: &[Parameter]| -> Vec<Option<(FileId, ParamId)>> {
             parameters.iter().map(|p| p.declaration).collect()
         };
@@ -5663,7 +5712,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
             &declarations_of(&expanded),
             &own_type_parameters,
             Some(&declarations_of(&declared)),
-            is_instantiated,
+            mapper,
         );
         outer_scope.mapper = saved_mapper;
         (expanded, outer_scope)
@@ -5783,7 +5832,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
             }
         };
         let parameter = self.c.mapped_type_param(ty);
-        let outer_scope = self.enter_new_scope(&[], &[parameter], None, false);
+        let outer_scope = self.enter_new_scope(&[], &[parameter], None, MapperId::IDENTITY);
         let name = if self.enclosing_declaration.is_some() {
             self.type_parameter_to_name(parameter)
         } else {

@@ -4,3 +4,5 @@
 
 # The release tools (npm ci --prefix .github/npm)
 node_modules/
+
+scratch

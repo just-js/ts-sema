@@ -8,8 +8,8 @@
 //   dependencies from capi/ (no build or dev dependencies, no proc-macros: those only run at compile time). crates.io
 //   crates with their license and Cargo.lock's SHA-256; Bun's crates (vendor/bun, unmodified) as Bun's at its commit
 // - Bun, typescript-go (the checker is its port: diagnostic messages, lib files), mimalloc (mimalloc variant), the Rust
-//   standard library, and the static libraries build.js linked into ts_sema.node (build.json "static": libzstd, on
-//   musl LLVM's libunwind) with the version of the package that installed them.
+//   standard library, and the static libraries build.js linked into ts_sema.node (build.json "static": on musl
+//   LLVM's libunwind) with the version of the package that installed them.
 // Needs Node 20+ and cargo (with the toolchain build.js used: RUSTUP_TOOLCHAIN). No other dependencies.
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -117,7 +117,7 @@ if (build.variant === 'mimalloc') {
 const rustVersion = build.rustc.match(/^rustc (\S+)/)?.[1] ?? 'unknown'
 others.push(component('library', 'rust-std', rustVersion, `pkg:generic/rust-std@${rustVersion}`, 'MIT OR Apache-2.0',
   { description: `The Rust standard library of ${build.rustc}` }))
-const staticLicenses = { zstd: 'BSD-3-Clause OR GPL-2.0-only', unwind: 'Apache-2.0 WITH LLVM-exception' }
+const staticLicenses = { unwind: 'Apache-2.0 WITH LLVM-exception' }
 for (const [lib, info] of Object.entries(build.static || {})) {
   const name = info.package || `lib${lib}`
   const v = info.version || 'unknown'

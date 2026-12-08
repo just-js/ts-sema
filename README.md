@@ -20,7 +20,7 @@ The Bun commit, its TypeScript version and the rest of the pins are in
 | `capi/` | our crate `ts_sema` (`staticlib`): its own cargo workspace, with path deps into `vendor/bun`. `include/ts_sema.h` is the header |
 | `vendor/bun/` | the Bun sources the build needs, unmodified: the crates `capi` depends on (`upstream.json` `crates`), Bun's root `Cargo.toml`/`rust-toolchain.toml` (not its `Cargo.lock`: `capi/Cargo.lock` is ours, pruned from it), `LICENSE.md`, and the TypeScript `lib.*.d.ts` bundle (`src/runtime/cli/typescript_libs.bin`) |
 | `vendor/mimalloc/` | `src/`, `include/` and `LICENSE` of Bun's mimalloc fork (oven-sh/mimalloc), at the commit Bun pins |
-| `codegen/` | the three files the crates `include!` (`BUN_CODEGEN_DIR`), made by Bun's own generators |
+| `codegen/` | the four files the crates `include!` (`BUN_CODEGEN_DIR`), made by Bun's own generators |
 | `patches/` | our patches to the vendored sources, applied by `sync.js` (none yet) |
 | `build.js` | builds `dist/` |
 | `sync.js` | refreshes `vendor/`, `codegen/`, `capi/Cargo.lock` and `upstream.json` from a Bun commit or tag |
@@ -42,16 +42,16 @@ The Bun commit, its TypeScript version and the rest of the pins are in
 
 ## Requirements
 
-- A nightly Rust toolchain with cargo. Bun pins one in
-  `vendor/bun/rust-toolchain.toml`; newer nightlies work too (`build.js`
-  enables `allocator_ext` when rustc knows it).
+- The nightly Rust toolchain that Bun pins (`upstream.json` `rust_toolchain`), with cargo. Bun uses unstable features, so
+  older and newer nightlies may not compile it.
 - A C compiler and `ar`, for mimalloc (`CC`, `AR`; default `cc`, `ar`).
-- About 3 GB of free memory for rustc: the `bun_sema` crate alone peaks there.
-  A full build is about 7 minutes on one core here.
-- Network access for cargo to fetch the crates.io dependencies (54 crates,
+- More than 5 GB of free memory for rustc, nearly all for the `bun_sema` crate. With
+  `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_PROFILE_RELEASE_DEBUG=0` in the environment about 3.5 GB is enough (for
+  testing: the result may be slower than a release build). Such a build takes about 12 minutes on one core here.
+- Network access for cargo to fetch the crates.io dependencies (53 crates,
   pinned by `capi/Cargo.lock`).
 - To link the result: dead-code elimination (`-Wl,--gc-sections`, or
-  `-Wl,-dead_strip` on macOS), libzstd, and rustc's native libraries;
+  `-Wl,-dead_strip` on macOS) and rustc's native libraries;
   `dist/build.json` `link` lists them. Dead-code elimination is required: the
   archive refers to ~760 symbols of Bun's C/C++ side (uWebSockets, BoringSSL, …)
   from code the checker never reaches. Rust links its own binaries that way.
@@ -124,9 +124,9 @@ attaches to the release, for `x86_64`/`aarch64` Linux (gnu and musl) and macOS:
   shared library and `ts_sema.node` (all three without debug info, symbols kept), the header, `build.json`, `sbom.cdx.json`
 - `ts-sema-<target>-debug.tar.gz`: the debug info (line tables) split off them: `libts_sema.a` as built, to link
   with line tables in your own binary, and for the shared library and the addon `<file>.debug` (Linux) or
-  `<file>.dSYM` (macOS; Intel macOS has only the archive)
+  `<file>.dSYM` (macOS)
 - `ts-sema-<target>.cdx.json`: the SBOM (CycloneDX 1.6, `sbom.js`): the crates compiled in, with licenses and
-  checksums, Bun, typescript-go, mimalloc, the Rust standard library, and the static libzstd/libunwind in the addon
+  checksums, Bun, typescript-go, mimalloc, the Rust standard library, and on musl the static libunwind in the addon
 
 plus `SHA256SUMS` and `ts-sema-<version>.sigstore.json` (the attestation bundle). Each asset has a signed build
 provenance attestation (Sigstore, the release run's identity), and the release itself is immutable, with GitHub's
@@ -142,8 +142,8 @@ lldb follow the binary's gnu-debuglink), or install it by build-id as
 (macOS: the UUID, which matches the `.dSYM`).
 
 Every build uses Bun's pinned nightly (`upstream.json` `rust_toolchain`). The
-musl builds run natively in Alpine 3.23 (`docker run` on the Ubuntu runners), Intel macOS is cross-built on Apple
-silicon; the tests run on every build except Intel macOS.
+musl builds run natively in Alpine 3.23 (`docker run` on the Ubuntu runners), Intel macOS on an
+Intel runner; the tests run on every build.
 
 ## Releasing
 
@@ -222,7 +222,7 @@ node npm.js 0.0.1 --publish     # same, then npm publish (platform packages firs
 ```
 
 `npm.js` checks every asset against the release's `SHA256SUMS`; each package carries `LICENSE`, Bun's and mimalloc's
-licenses and a `NOTICE` of what the addon contains. Intel macOS has no package (no addon build).
+licenses and a `NOTICE` of what the addon contains. Intel macOS has no package yet.
 
 ## The C ABI
 

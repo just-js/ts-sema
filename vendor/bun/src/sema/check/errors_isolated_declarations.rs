@@ -224,10 +224,10 @@ impl<'p, 's> Checker<'p, 's> {
         if !is_entity_name_expression(self.hir(file), e) {
             return false;
         }
-        let ExprKind::Dot { obj, .. } = hir[e].kind else {
+        let ExprKind::Dot { obj, .. } = hir.checked_kind(e) else {
             return false;
         };
-        match hir[obj].kind {
+        match hir.checked_kind(obj) {
             ExprKind::Ident(known::Symbol) => {
                 let global = self.files().global(known::Symbol, SymFlags::VALUE);
                 global.is_some() && self.symbol_of_identifier(file, obj, known::Symbol) == global
@@ -641,14 +641,15 @@ impl<'p, 's> Checker<'p, 's> {
             ExprKind::Binary { left, .. } => left,
             _ => return false,
         };
-        if !matches!(hir[left].kind, ExprKind::Dot { .. }) || is_parenthesized(self.hir(file), left)
+        if !matches!(hir.checked_kind(left), ExprKind::Dot { .. })
+            || is_parenthesized(self.hir(file), left)
         {
             return false;
         }
         // `GetLeftmostExpression(left, stopAtCallExpressions)`
         let mut at = left;
         loop {
-            let next = match hir[at].kind {
+            let next = match hir.checked_kind(at) {
                 ExprKind::Unary {
                     op: UnOp::PostInc | UnOp::PostDec,
                     operand,
@@ -723,6 +724,28 @@ impl<'p, 's> Checker<'p, 's> {
         if !self.iso_is_child_of_bound_expando(tx.file, node) {
             let reported = self.iso_error_for(tx.file, node);
             tx.reported.push(reported);
+        }
+    }
+
+    /// `iso_report` for the parameter name in `predicate`, which is its first word or the one after `asserts`.
+    pub(super) fn iso_report_predicate_parameter(&mut self, tx: &mut Emit, predicate: TypeNodeId) {
+        let hir = self.hir(tx.file);
+        let TypeNodeKind::Predicate { param, asserts, .. } = hir[predicate].kind else {
+            return;
+        };
+        let before = tx.reported.len();
+        self.iso_report(tx, hir.node(predicate));
+        // `iso_report` reports nothing for a child of a bound expando.
+        if tx.reported.len() > before
+            && let Some(reported) = tx.reported.last_mut().filter(|it| it.code == 9039)
+        {
+            if asserts {
+                let after = reported.start as usize + b"asserts".len();
+                reported.start = skip_trivia(&hir.text, after) as u32;
+            }
+            let name = self.atoms().bytes(param);
+            reported.end = reported.start + name.len() as u32;
+            reported.args = vec![name.to_vec()];
         }
     }
 

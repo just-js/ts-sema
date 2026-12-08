@@ -2,7 +2,7 @@
 // time. Do not edit. Regenerate with `bun bd`.
 
 #[allow(dead_code, unreachable_pub, unused)]
-pub const SHA: &str = "1917b1aaba8761e4510a317aa8635f8d797a5688";
+pub const SHA: &str = "7b6f749949c66f0f94263f9987eefb2a784a7859";
 #[allow(dead_code, unreachable_pub, unused)]
 pub const REPORTED_NODEJS_VERSION: &str = "26.12.1";
 #[allow(dead_code, unreachable_pub, unused)]
@@ -19,7 +19,7 @@ pub const FALLBACK_HTML_VERSION: &str = "0000000000000000";
 pub const VERSION: crate::Version = crate::Version {
     major: 1,
     minor: 4,
-    patch: 4,
+    patch: 6,
 };
 #[allow(dead_code, unreachable_pub, unused)]
 pub const BASE_PATH: &[u8] = "".as_bytes();

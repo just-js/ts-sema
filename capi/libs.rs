@@ -1,13 +1,14 @@
 //! TypeScript's `lib.*.d.ts` files: the ones built in, as `bun check` has them, or the set an embedder registered with
 //! `bun_sema_set_libs`, which then replaces them for the whole process.
 //!
-//! The built-in part is a copy of Bun's `src/runtime/cli/typescript_libs.rs` (same tree, at 1917b1a; Bun's MIT
+//! The built-in part is a copy of Bun's `src/runtime/cli/typescript_libs.rs` (same tree, at 7b6f749; Bun's MIT
 //! license, `vendor/bun/LICENSE.md`), which lives in the `bun_runtime` crate. The bundle is Bun's `typescript_libs.bin`
 //! (written by `scripts/update-typescript-libs.ts`): the number of files as a `u32`, as many records sorted by name,
-//! then the files, each a zstd frame of its own. Decompressing needs libzstd at link time. With
+//! then the files, each a zstd frame of its own (the long ones several). With
 //! `--cfg ts_sema_no_builtin_libs` (`build.js --no-builtin-libs`) the bundle is empty.
 
 use bun_sema_driver::host::BundledLibs;
+use bun_threading::Guarded;
 use std::borrow::Cow;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -49,8 +50,35 @@ const DICTIONARIES: [&[u8]; 2] = [b"lib.es5.d.ts", b"lib.dom.d.ts"];
 
 fn dictionary(index: usize) -> Option<&'static [u8]> {
     static TEXTS: [OnceLock<Option<Vec<u8>>>; 2] = [const { OnceLock::new() }; 2];
-    let text = || bun_zstd::decompress_alloc(frame(DICTIONARIES[index])?.0).ok();
+    let text = || decompress_frames(frame(DICTIONARIES[index])?.0);
     TEXTS[index].get_or_init(text).as_deref()
+}
+
+/// Decompresses a file of several frames, on the check's idle threads if there are any.
+fn decompress_frames(mut frames: &[u8]) -> Option<Vec<u8>> {
+    let len = bun_zstd::decompressed_size(frames)?;
+    let mut text = Vec::with_capacity(len);
+    let (mut room, mut parts) = (&mut text.spare_capacity_mut()[..len], Vec::new());
+    while !frames.is_empty() {
+        let (first, rest) = bun_zstd::split_first_frame(frames)?;
+        let (to, left) = room.split_at_mut_checked(bun_zstd::decompressed_size(first)?)?;
+        parts.push(Guarded::new((first, to, false)));
+        (frames, room) = (rest, left);
+    }
+    bun_sema::util::with_helpers(|in_parallel| {
+        in_parallel(parts.len(), &|at| {
+            let (frame, to, is_written) = &mut *parts[at].lock();
+            bun_alloc::prefault(to);
+            *is_written = bun_zstd::decompress_exact(to, frame);
+        });
+    });
+    if !room.is_empty() || !parts.iter().all(|it| it.lock().2) {
+        return None;
+    }
+    drop(parts);
+    // SAFETY: the parts are all of the `len` bytes, and each has been written.
+    unsafe { text.set_len(len) };
+    Some(text)
 }
 
 /// A built-in file's text.

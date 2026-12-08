@@ -58,6 +58,14 @@ impl Checker<'_, '_> {
         }
     }
 
+    /// `GetDiagnostics` reads a file's diagnostics right after checking it, in program order, so diagnostics that checking
+    /// a later file adds to it are never read.
+    fn is_checked_before_visited_file(&self, file: FileId) -> bool {
+        let files = self.files();
+        let order = |f: FileId| (!files.module(f).is_lib, files.rank_of_file(f));
+        (self.task.file).is_some_and(|visited| order(file) < order(visited))
+    }
+
     /// `getResolvedBaseConstraint`: reports 2313 for the key of the mapped type at `mapped`, whose base constraint
     /// turned out to be circular.
     pub(super) fn report_circular_mapped_key(&mut self, file: FileId, mapped: TypeNodeId) {
@@ -66,13 +74,8 @@ impl Checker<'_, '_> {
             return;
         };
         let param = &hir[hir[m].param];
-        // `GetDiagnostics` reads a file's diagnostics right after checking it, in program order, so diagnostics that
-        // checking a later file adds to it are never read.
-        let files = self.files();
-        let order = |f: FileId| (!files.module(f).is_lib, files.rank_of_file(f));
-        let is_read = (self.task.file).is_none_or(|checked| order(checked) <= order(file));
         let constraint = param.constraint;
-        if constraint.is_none() || !is_read {
+        if constraint.is_none() || self.is_checked_before_visited_file(file) {
             return;
         }
         let start = start_of_type(hir, constraint);
@@ -123,6 +126,7 @@ impl Checker<'_, '_> {
             ) || matches!(bound.member_owner[i], MemberOwner::None)
                 || unchecked.contain(hir[member].start)
                 || self.is_never_checked(hir[member].start)
+                || self.is_left_out(file, hir[member].func)
             {
                 continue;
             }
@@ -141,6 +145,7 @@ impl Checker<'_, '_> {
             if matches!(bound.fns[i].owner, FnOwner::None)
                 || unchecked.contain(hir[func].start)
                 || self.is_never_checked(hir[func].start)
+                || self.is_left_out(file, func)
             {
                 continue;
             }
@@ -213,8 +218,8 @@ impl Checker<'_, '_> {
             (None, Some(setter)) => (setter, 2502),
             // tsgo reports it on the set accessor, which may be nil.
             _ if auto_accessor.is_some_and(|(file, m)| self.hir(file)[m].ty.is_some()) => {
-                match setter {
-                    Some(setter) => (setter, 2502),
+                match setter.or_else(|| auto_accessor.filter(|_| self.files.is_compile_build())) {
+                    Some(accessor) => (accessor, 2502),
                     None => {
                         let err = Reported::new(NOWHERE, 2502, held(vec![name]));
                         return self.add_diagnostic_of(Some(Query::Symbol(sym)), err);
@@ -222,7 +227,7 @@ impl Checker<'_, '_> {
                 }
             }
             _ => match getter {
-                Some(getter) if self.p.files.options.no_implicit_any => (getter, 7023),
+                Some(getter) if self.module_options(getter.0).no_implicit_any => (getter, 7023),
                 _ => return,
             },
         };
@@ -319,7 +324,7 @@ impl Checker<'_, '_> {
         func: FnId,
     ) {
         let (hir, bound) = (self.hir(file), self.bound(file));
-        let no_implicit_any = self.p.files.options.no_implicit_any;
+        let no_implicit_any = self.module_options(file).no_implicit_any;
         let fn_owner = bound.fns[func.idx()].owner;
         // `printed` is the position of the name shown in the message, if it isn't `of`'s name.
         let report_at_name = |c: &mut Self, of: FnId, code: u32, printed: Option<u32>| {

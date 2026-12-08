@@ -9,7 +9,6 @@ use super::errors_operators::{
     check_grammar_rest_element, check_instance_of_expression, check_satisfies,
     check_tagged_template, check_template_spans, check_yield_result,
 };
-use super::errors_statements::is_with_statement;
 use super::sink::MAX_SERIALIZATION_LEVEL;
 use super::*;
 use crate::bind::{Decl, FnOwner, Parent, PatParent};
@@ -24,6 +23,14 @@ use smallvec::SmallVec;
 /// frames come out of it too.
 const TASK_STACK: usize = 3 << 20;
 
+/// The same on a thread with `bun_sema_driver::WORKER_STACK_SIZE`, which the product checks on. What recurses between two
+/// looks at the stack has the rest.
+const TASK_STACK_OF_WORKER: usize = 24 << 20;
+
+/// The same on a thread with `bun_sema_driver::LAST_ROUND_STACK_SIZE`, for the files that need more.
+const TASK_STACK_OF_LAST_ROUND: usize = 252 << 20;
+const WORKER_STACK_LEFT_OVER: usize = 4 << 20;
+
 impl<'s> Checker<'_, 's> {
     /// Call this before the checker is used. See `TASK_STACK`.
     pub fn begin_stack_budget(&mut self) {
@@ -33,7 +40,15 @@ impl<'s> Checker<'_, 's> {
             "the thread has too little stack for a task"
         );
         self.stack_base = stack_pointer();
-        self.stack_limit = TASK_STACK;
+        let has = |limit: &usize| left >= limit + WORKER_STACK_LEFT_OVER;
+        let mut limits = [TASK_STACK_OF_LAST_ROUND, TASK_STACK_OF_WORKER].into_iter();
+        self.stack_limit = limits.find(has).unwrap_or(TASK_STACK);
+        self.has_stack_for_questions =
+            self.stack_limit != TASK_STACK && has(&(2 * self.stack_limit));
+    }
+
+    pub(super) fn has_stack_of_last_round(&self) -> bool {
+        self.stack_limit == TASK_STACK_OF_LAST_ROUND
     }
 
     /// Call this before `check_file`. `round` counts from 0, and no other task of the round has `index`. Without this
@@ -43,6 +58,10 @@ impl<'s> Checker<'_, 's> {
         self.task.own.set_sharing(Sharing::Publishes);
 
         self.order_dependent.clear();
+        self.has_uncommitted_measurement_cycle = false;
+        self.variances_awaiting_commit.get_mut().clear();
+        self.fixed_length_asked_last = None;
+        self.refused_instantiations_tried.clear();
     }
 
     /// Call after `check_file`. Returns true if the native stack ran out in that file, and resets
@@ -146,6 +165,8 @@ impl<'s> Checker<'_, 's> {
         never_checked
             .iter()
             .any(|&(from, to)| (from..to).contains(&pos))
+            || self.is_in_left_out_function(pos)
+            || self.is_in_dead_code(pos)
     }
 
     /// Records that `getTypeFromBindingElement` has checked `initializer`, in the parameter `root`.
@@ -239,6 +260,7 @@ impl<'s> Checker<'_, 's> {
     fn check_deferred_node(&mut self, file: FileId, e: ExprId) {
         let hir = self.hir(file);
         match hir[e].kind {
+            ExprKind::Fn(func) if self.is_left_out(file, func) => {}
             // `checkFunctionExpressionOrObjectLiteralMethodDeferred`, `checkAccessorDeclaration`
             ExprKind::Fn(func) => {
                 if matches!(hir[func].kind, FnKind::Getter | FnKind::Setter) {
@@ -322,6 +344,9 @@ impl<'s> Checker<'_, 's> {
 
     /// `checkSourceElement(node.Body())`, `checkExpressionCached(node.Body())`
     fn check_function_body(&mut self, file: FileId, func: FnId) {
+        if self.is_left_out(file, func) {
+            return;
+        }
         let function = &self.hir(file)[func];
         // `checkBlock`
         if matches!(function.body, FnBody::Block(_)) {
@@ -361,7 +386,8 @@ impl<'s> Checker<'_, 's> {
 
     /// `checkTypeParameters`: 2300 2706.
     fn check_type_parameters(&mut self, file: FileId, type_params: Span<TypeParamId>) {
-        let (hir, symbols) = (self.hir(file), &self.bound(file).type_param_symbol);
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        let symbols = &bound.type_param_symbol;
         let mut seen_default = false;
         for (index, tp) in type_params.iter().enumerate() {
             self.check_type_parameter(file, tp);
@@ -379,7 +405,10 @@ impl<'s> Checker<'_, 's> {
             }
             let symbol = symbols[tp.idx()];
             let mut earlier = type_params.iter().take(index);
-            if symbol.is_some() && earlier.any(|it| symbols[it.idx()] == symbol) {
+            if symbol.is_some()
+                && bound.symbol(symbol).decls.len() > 1
+                && earlier.any(|it| symbols[it.idx()] == symbol)
+            {
                 self.report_on_declaration_name(file, Decl::TypeParam(tp), 2300);
             }
         }
@@ -437,6 +466,9 @@ impl<'s> Checker<'_, 's> {
 
     /// `checkSignatureDeclaration`
     fn check_signature_declaration(&mut self, file: FileId, func: FnId) {
+        if self.is_left_out(file, func) {
+            return;
+        }
         let hir = self.hir(file);
         if matches!(
             hir[func].kind,
@@ -492,7 +524,8 @@ impl<'s> Checker<'_, 's> {
         if p != hir[func].this_param {
             // `checkExpressionCached(initializer)`: a loop that's being analyzed is hidden from it.
             let check = |c: &mut Self| {
-                let exits = c.check_name_and_initializer(file, node.pat, node.default, !has_body);
+                let (exits, _) =
+                    c.check_name_and_initializer(file, node.pat, node.default, !has_body);
                 if !exits {
                     c.check_parameter_initializer(file, p);
                 }
@@ -582,7 +615,7 @@ impl<'s> Checker<'_, 's> {
 
     /// `shouldCheckErasableSyntax`
     fn should_check_erasable_syntax(&self, file: FileId) -> bool {
-        self.p.files.options.erasable_syntax_only && !self.hir(file).is_js
+        self.module_options(file).erasable_syntax_only && !self.hir(file).is_js
     }
 
     /// From `checkAssertion`: reports 1294 for `<T>operand`, from the `<` up to
@@ -599,7 +632,7 @@ impl<'s> Checker<'_, 's> {
 
     /// `checkFunctionOrMethodDeclaration`: the body isn't deferred.
     fn check_function_or_method_declaration(&mut self, file: FileId, func: FnId) {
-        if func.is_none() {
+        if func.is_none() || self.is_left_out(file, func) {
             return;
         }
         let hir = self.hir(file);
@@ -618,26 +651,27 @@ impl<'s> Checker<'_, 's> {
     /// The part of `checkVariableLikeDeclaration` from `node.Name()` to the initializer, for a
     /// parameter or a binding element. `is_bodiless` means the declaration belongs to a parameter
     /// of a function without a body. Returns true where tsgo reports TS2371 and returns early. The
-    /// caller reports it on its own node.
+    /// caller reports it on its own node. Also returns the result of `check_binding_name`.
     fn check_name_and_initializer(
         &mut self,
         file: FileId,
         name: PatId,
         initializer: ExprId,
         is_bodiless: bool,
-    ) -> bool {
+    ) -> (bool, Option<TypeId>) {
         let exits = is_bodiless && initializer.is_some();
         // Binding pattern elements are checked before the early return. An identifier's type is
         // resolved after it.
+        let mut type_of_name = None;
         if !exits || !matches!(self.hir(file)[name].kind, PatKind::Ident(_)) {
-            self.check_binding_name(file, name, is_bodiless);
+            type_of_name = self.check_binding_name(file, name, is_bodiless);
         }
         if exits || self.is_binding_pattern_in_ambient_or_type_node(file, name) {
             self.leave_unvisited(file, initializer);
         } else {
             self.check_expression(file, initializer);
         }
-        exits
+        (exits, type_of_name)
     }
 
     /// `IsBindingPattern(name) && isInAmbientOrTypeNode(node)`, for `name`'s declaration `node`. If
@@ -662,18 +696,26 @@ impl<'s> Checker<'_, 's> {
     }
 
     /// `checkVariableLikeDeclaration`, the part for `node.Name()`: a name, or the elements of a
-    /// pattern (`checkBindingElement`).
-    fn check_binding_name(&mut self, file: FileId, pat: PatId, is_bodiless: bool) {
+    /// pattern (`checkBindingElement`). Returns what `getTypeOfSymbol` returns for a name.
+    fn check_binding_name(
+        &mut self,
+        file: FileId,
+        pat: PatId,
+        is_bodiless: bool,
+    ) -> Option<TypeId> {
         if pat.is_none() || self.is_stack_low() {
-            return;
+            return None;
         }
         let hir = self.hir(file);
         match hir[pat].kind {
             PatKind::Missing => {}
             PatKind::Ident(name) => {
-                self.type_of_pat(file, pat);
+                let cuts = self.interruptions();
+                let ty = self.type_of_pat(file, pat);
+                let is_complete = cuts == self.interruptions();
                 self.report_on_circular_pat(file, pat);
                 self.check_collisions_for_declaration_name(file, pat, name);
+                return is_complete.then_some(ty);
             }
             PatKind::Object(props) => {
                 self.check_empty_binding_pattern(file, pat);
@@ -713,10 +755,12 @@ impl<'s> Checker<'_, 's> {
                     {
                         continue;
                     }
-                    if self.check_name_and_initializer(file, name, prop.default, is_bodiless) {
+                    let (exits, type_of_name) =
+                        self.check_name_and_initializer(file, name, prop.default, is_bodiless);
+                    if exits {
                         self.error(file, name, 2371, &[]);
                     }
-                    self.check_binding_element_initializer(file, hir[p].value, hir[p].default);
+                    self.check_binding_element_initializer(file, name, prop.default, type_of_name);
                 }
                 self.current_source_element = saved;
             }
@@ -743,19 +787,18 @@ impl<'s> Checker<'_, 's> {
                     {
                         continue;
                     }
-                    if self.check_name_and_initializer(
-                        file,
-                        hir[e].pat,
-                        hir[e].default,
-                        is_bodiless,
-                    ) {
-                        self.error(file, hir[e].pat, 2371, &[]);
+                    let (name, default) = (hir[e].pat, hir[e].default);
+                    let (exits, type_of_name) =
+                        self.check_name_and_initializer(file, name, default, is_bodiless);
+                    if exits {
+                        self.error(file, name, 2371, &[]);
                     }
-                    self.check_binding_element_initializer(file, hir[e].pat, hir[e].default);
+                    self.check_binding_element_initializer(file, name, default, type_of_name);
                 }
                 self.current_source_element = saved;
             }
         }
+        None
     }
 
     /// True if the pattern element `p` has a `PropertyName` and a name: `{ a: b }`, not `{ a }`.
@@ -828,7 +871,7 @@ impl<'s> Checker<'_, 's> {
             }
             return;
         }
-        self.check_binding_name(file, decl.pat, false);
+        let type_of_name = self.check_binding_name(file, decl.pat, false);
         // "Don't validate for-in initializer as it is already an error"
         if is_in_for_in {
             self.leave_unvisited(file, decl.init);
@@ -839,7 +882,7 @@ impl<'s> Checker<'_, 's> {
         } else {
             self.check_expression(file, decl.init);
         }
-        self.check_variable_initializer(file, d);
+        self.check_variable_initializer(file, d, type_of_name);
         if matches!(decl.kind, VarKind::Using | VarKind::AwaitUsing) {
             self.check_initializer_of_using_declaration(file, d);
         }
@@ -952,7 +995,8 @@ impl<'s> Checker<'_, 's> {
                         if hir[member.func].flags.contains(Flags::GENERATOR)
                             && self.is_identifier_named_constructor(file, m)
                         {
-                            self.error(file, hir.name(hir.node(m)), 1368, &[]);
+                            let class = self.special_constructor_error_class(file, m);
+                            self.error(file, hir.name(hir.node(m)), 1368, &[]).class = class;
                         }
                     }
                 }
@@ -965,7 +1009,8 @@ impl<'s> Checker<'_, 's> {
                     if self.is_identifier_named_constructor(file, m)
                         && hir.kind(hir.parent(hir.node(m))).is_class_like()
                     {
-                        self.error(file, hir.name(hir.node(m)), 1341, &[]);
+                        let class = self.special_constructor_error_class(file, m);
+                        self.error(file, hir.name(hir.node(m)), 1341, &[]).class = class;
                     }
                 }
                 _ => {}
@@ -1000,6 +1045,7 @@ impl<'s> Checker<'_, 's> {
             // `return` requests the signature's return type, which is a separate resolution.
             if matches!(member.kind, MemberKind::Getter | MemberKind::Setter)
                 && self.bound(file).member_symbol[m.idx()].is_some()
+                && !self.is_left_out(file, member.func)
             {
                 let symbol = self.symbol_of_member(file, m);
                 self.type_of_symbol(symbol);
@@ -1167,6 +1213,38 @@ impl<'s> Checker<'_, 's> {
     }
 
     /// `checkSourceElement` for a type node.
+    /// `checkJSDocTypeIsInJsFile` for `?T`, `!T`, `T?` and `T!`: 17019 17020.
+    pub(super) fn report_jsdoc_type(
+        &mut self,
+        file: FileId,
+        node: TypeNodeId,
+        class: DiagnosticClass,
+    ) {
+        let hir = self.hir(file);
+        let TypeNodeKind::JSDoc {
+            ty,
+            kind,
+            is_postfix,
+        } = hir[node].kind
+        else {
+            return;
+        };
+        if has_parse_diagnostics(hir) {
+            return;
+        }
+        let is_nullable = kind == JSDocTypeKind::Nullable;
+        let mut suggestion = self.type_from_node(file, ty);
+        // `getNullableType`
+        if is_nullable && !suggestion.is_never() && suggestion != TypeId::VOID {
+            let null: &[TypeId] = if is_postfix { &[] } else { &[TypeId::NULL] };
+            suggestion = self.union(&[&[suggestion, TypeId::UNDEFINED], null].concat());
+        }
+        let token = Arg::Text(if is_nullable { "?" } else { "!" });
+        let code = if is_postfix { 17019 } else { 17020 };
+        let arguments = [token, Arg::Type(suggestion)];
+        self.error(file, node, code, &arguments).class = class;
+    }
+
     pub(super) fn check_type_node(&mut self, file: FileId, node: TypeNodeId) {
         if node.is_none() || self.is_stack_low() {
             return;
@@ -1209,7 +1287,7 @@ impl<'s> Checker<'_, 's> {
                 self.check_members(file, members);
                 let ty = self.type_from_node(file, node);
                 if (members.iter()).any(|m| hir[m].kind == MemberKind::IndexSignature) {
-                    self.check_index_constraints(file, ty, &[(file, members)], false, None);
+                    self.check_index_constraints(file, ty, Ok(&[(file, members)]), false, None);
                 }
                 // Another task may have stored `ty`.
                 self.get_members_of_type_literal(file, members);
@@ -1230,22 +1308,9 @@ impl<'s> Checker<'_, 's> {
                 ..
             } => {}
             // `checkJSDocType`: `checkJSDocTypeIsInJsFile`
-            TypeNodeKind::JSDoc {
-                ty,
-                kind,
-                is_postfix,
-            } => {
-                let is_nullable = kind == JSDocTypeKind::Nullable;
+            TypeNodeKind::JSDoc { ty, .. } => {
                 if !hir.is_js {
-                    let mut suggestion = self.type_from_node(file, ty);
-                    // `getNullableType`
-                    if is_nullable && !suggestion.is_never() && suggestion != TypeId::VOID {
-                        let null: &[TypeId] = if is_postfix { &[] } else { &[TypeId::NULL] };
-                        suggestion = self.union(&[&[suggestion, TypeId::UNDEFINED], null].concat());
-                    }
-                    let token = Arg::Text(if is_nullable { "?" } else { "!" });
-                    let code = if is_postfix { 17019 } else { 17020 };
-                    self.grammar_error_on_node(file, node, code, &[token, Arg::Type(suggestion)]);
+                    self.report_jsdoc_type(file, node, DiagnosticClass::TypeScriptGrammar);
                 }
                 self.check_type_node(file, ty);
             }
@@ -1305,7 +1370,7 @@ impl<'s> Checker<'_, 's> {
                 self.current_source_element = saved;
                 self.check_type_node(file, hir[mapped].name_ty);
                 self.check_type_node(file, hir[mapped].ty);
-                if hir[mapped].ty.is_none() && self.p.files.options.no_implicit_any {
+                if hir[mapped].ty.is_none() && self.module_options(file).no_implicit_any {
                     self.error(file, node, 7039, &[]);
                 }
                 self.type_from_node(file, node);
@@ -1321,7 +1386,7 @@ impl<'s> Checker<'_, 's> {
     /// `checkSourceElement(node.ElseStatement)`, is the next loop iteration here, so a chain of
     /// `else if` doesn't use any stack.
     fn check_source_element(&mut self, file: FileId, s: StmtId) {
-        if s.is_none() || self.is_stack_low() {
+        if s.is_none() || self.is_stack_low() || self.is_dead_statement(file, s) {
             return;
         }
         let hir = self.hir(file);
@@ -1331,14 +1396,16 @@ impl<'s> Checker<'_, 's> {
         loop {
             self.enter_source_element(CurrentNode::Node(file, hir.node(node)));
             if !self.within_unreachable_code
-                && self.p.files.options.allow_unreachable_code != Some(true)
+                && self.module_options(file).allow_unreachable_code != Some(true)
                 && self.check_source_element_unreachable(file, node)
             {
                 self.within_unreachable_code = true;
             }
             self.check_source_element_worker(file, node);
             match hir[node].kind {
-                StmtKind::If { no, .. } if no.is_some() => node = no,
+                StmtKind::If { no, .. } if no.is_some() && !self.is_dead_statement(file, no) => {
+                    node = no
+                }
                 _ => break,
             }
         }
@@ -1346,8 +1413,7 @@ impl<'s> Checker<'_, 's> {
         self.within_unreachable_code = save_within_unreachable_code;
     }
 
-    /// `checkSourceElementWorker`. The head of a `for` and the object of a `with` are stored as
-    /// statements but aren't statements.
+    /// `checkSourceElementWorker`.
     fn check_source_element_worker(&mut self, file: FileId, s: StmtId) {
         if s.is_none() {
             return;
@@ -1356,18 +1422,19 @@ impl<'s> Checker<'_, 's> {
         // `checkGrammarStatementInAmbientContext`, for the statements that continue regardless of
         // its result.
         if self.has_ambient_context
-            && match hir[s].kind {
+            && matches!(
+                hir[s].kind,
                 StmtKind::Empty
-                | StmtKind::Debugger
-                | StmtKind::Expr(_)
-                | StmtKind::If { .. }
-                | StmtKind::While { .. }
-                | StmtKind::DoWhile { .. }
-                | StmtKind::Switch { .. }
-                | StmtKind::Try { .. } => true,
-                StmtKind::Block(_) => !is_with_statement(hir, s),
-                _ => false,
-            }
+                    | StmtKind::Debugger
+                    | StmtKind::Expr(_)
+                    | StmtKind::Directive { .. }
+                    | StmtKind::Block(_)
+                    | StmtKind::If { .. }
+                    | StmtKind::While { .. }
+                    | StmtKind::DoWhile { .. }
+                    | StmtKind::Switch { .. }
+                    | StmtKind::Try { .. }
+            )
         {
             self.check_grammar_statement_in_ambient_context(file, s);
         }
@@ -1375,14 +1442,16 @@ impl<'s> Checker<'_, 's> {
             self.check_grammar_modifiers_of_statement(file, s);
         }
         match hir[s].kind {
-            StmtKind::Expr(e) => self.check_expression(file, e),
+            StmtKind::Expr(e) | StmtKind::Directive { expr: e, .. } => {
+                self.check_expression(file, e)
+            }
             // `checkThrowStatement`: after a line break the thrown expression is missing.
             StmtKind::Throw(e) => {
                 if !self.check_grammar_statement_in_ambient_context(file, s)
                     && matches!(hir[e].kind, ExprKind::Missing)
                 {
                     let at = (file, hir[e].pos, super::explain::NO_LENGTH);
-                    self.grammar_error_at(at, 1142, &[]);
+                    self.early_grammar_error_at(at, 1142, &[]);
                 }
                 self.check_expression(file, e);
             }
@@ -1577,9 +1646,7 @@ impl<'s> Checker<'_, 's> {
                 self.check_truthiness_expression(file, test);
             }
             // `checkWithStatement`: checks the object, not the body.
-            StmtKind::Block(list) if is_with_statement(hir, s) => {
-                self.check_with_statement(file, s, list)
-            }
+            StmtKind::With { object, body } => self.check_with_statement(file, s, object, body),
             StmtKind::Block(list) => self.check_source_elements(file, list),
             StmtKind::Switch { expr, cases } => {
                 self.check_expression(file, expr);
@@ -1591,7 +1658,7 @@ impl<'s> Checker<'_, 's> {
                     }
                     self.check_source_elements(file, hir[c].body);
                     let fallthrough = bound.case_fallthrough[c.idx()];
-                    if self.p.files.options.no_fallthrough_cases_in_switch
+                    if self.module_options(file).no_fallthrough_cases_in_switch
                         && fallthrough.is_some()
                         && self.is_reachable(file, fallthrough)
                     {
@@ -1624,7 +1691,7 @@ impl<'s> Checker<'_, 's> {
                 if !self.check_grammar_statement_in_ambient_context(file, s) {
                     self.check_grammar_duplicate_label(file, s, label);
                 }
-                if self.p.files.options.allow_unused_labels == Some(false)
+                if self.module_options(file).allow_unused_labels == Some(false)
                     && bound.unused_labels.contains(&s)
                 {
                     self.error_at(self.span_of_token(file, hir[s].start), 7028, &[]);
@@ -1638,7 +1705,7 @@ impl<'s> Checker<'_, 's> {
                     if let ModuleName::Ident(name) = hir[module].name {
                         self.check_collisions_for_declaration_name(file, s, name);
                     }
-                    let options = &self.p.files.options;
+                    let options = self.module_options(file);
                     // `ShouldPreserveConstEnums`
                     let preserves_const_enums =
                         options.preserve_const_enums || options.isolated_modules;
@@ -1689,7 +1756,7 @@ impl<'s> Checker<'_, 's> {
             cold_path();
             self.check_const_enum_access(file, e, ty);
         }
-        match hir[e].kind {
+        match hir.checked_kind(e) {
             ExprKind::Template { exprs, .. } | ExprKind::Array(exprs) => {
                 for x in hir.ids(exprs) {
                     self.check_expression(file, x);
@@ -1794,7 +1861,7 @@ impl<'s> Checker<'_, 's> {
                 self.check_expression(file, x);
             }
             ExprKind::Super => self.mark_super_property_in_static_initializer(file, e),
-            ExprKind::Regex => self.check_grammar_regular_expression_literal(file, e),
+            ExprKind::Regex { .. } => self.check_grammar_regular_expression_literal(file, e),
             ExprKind::Unary { op: UnOp::Void, .. } => self.check_node_deferred(file, e),
             ExprKind::Dot { obj: x, .. }
             | ExprKind::Unary { operand: x, .. }

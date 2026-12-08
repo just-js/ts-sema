@@ -6,8 +6,8 @@ Ways to call ts-sema from other languages and runtimes, all over the same C ABI
 ## napi/
 
 An N-API addon for **Node and Bun** (Deno loads N-API addons too, untested), `ts_sema.node`, with the static
-library linked in (and libzstd, plus LLVM's libunwind on musl, when static
-versions are available), so it needs nothing else installed.
+library linked in (and on musl LLVM's libunwind, when a static version is
+available), so it needs nothing else installed.
 
 ```js
 import { check, checkSync } from './bindings/napi/index.js'
