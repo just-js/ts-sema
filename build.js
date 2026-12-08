@@ -76,7 +76,8 @@ if (windows && flag('--napi')) throw new Error('--napi is not supported on Windo
 const lto = opt('--lto', 'off')
 // clang for MSVC targets: the DLL C runtime, which Rust's MSVC targets use, and lld.
 const msvcCompile = windows ? ['-fms-runtime-lib=dll'] : []
-const msvcLink = windows ? ['-fuse-ld=lld'] : []
+// clang's driver (not clang-cl) links the static runtime, libcmt, whatever -fms-runtime-lib says.
+const msvcLink = windows ? ['-fuse-ld=lld', '-Wl,/nodefaultlib:libcmt', '-lmsvcrt', '-lucrt', '-lvcruntime'] : []
 log(`${variant} for ${triple}, ${rustcInfo.split('\n')[0]}`)
 
 // Newer nightlies split `allocator_api`, and Bun (pinned to an older nightly) only enables the old feature. A rustc
